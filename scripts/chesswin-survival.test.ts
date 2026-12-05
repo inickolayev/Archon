@@ -175,7 +175,7 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
   // Without this the file above survives and admission ignores it: every `bin/factory run`
   // of the Factory's pack is refused again (chesswin-factory#40).
   'the Factory runs its global pack under a pinned --workflow-source (wiring)': [
-    ['packages/cli/src/commands/workflow-run-admission.ts', 'workflowSourceAdmits('],
+    ['packages/cli/src/commands/workflow-run-source-check.ts', 'workflowSourceAdmits('],
   ],
 };
 

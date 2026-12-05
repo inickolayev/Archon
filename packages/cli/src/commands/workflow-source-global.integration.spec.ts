@@ -6,7 +6,7 @@
  * scope — and only it — with ARCHON_WORKFLOW_SOURCE_ADMITS_GLOBAL=1 (chesswin-factory#40).
  * Fixture helpers follow upstream's workflow-dry-run-source.integration.spec.ts.
  */
-import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,30 +52,15 @@ async function dryRun(
   workflow: string,
   source: string | null = fx.source
 ): Promise<DryRunResult> {
-  // The JSON result goes through process.stdout.write, which captureCommand does not see.
-  let json = '';
-  const write = spyOn(process.stdout, 'write').mockImplementation(((
-    chunk: string | Uint8Array,
-    ...rest: unknown[]
-  ) => {
-    json += typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk);
-    const done = rest.find(arg => typeof arg === 'function') as (() => void) | undefined;
-    done?.();
-    return true;
-  }) as typeof process.stdout.write);
-  let result: Awaited<ReturnType<typeof captureWorkflowCommand>>;
-  try {
-    result = await captureWorkflowCommand(fx.home, async host => {
-      await workflowRunCommand(host, fx.target, workflow, '', {
-        ...(source === null ? {} : { discoveryCwd: source }),
-        dryRun: true,
-        defaultStubs: true,
-        json: true,
-      });
+  const result = await captureWorkflowCommand(fx.home, async host => {
+    await workflowRunCommand(host, fx.target, workflow, '', {
+      ...(source === null ? {} : { discoveryCwd: source }),
+      dryRun: true,
+      defaultStubs: true,
+      json: true,
     });
-  } finally {
-    write.mockRestore();
-  }
+  });
+  const json = result.stdout;
   if (!json.trim()) throw new Error(`No dry-run result in output:\n${result.output}`);
   return dryRunResultSchema.parse(JSON.parse(json));
 }
