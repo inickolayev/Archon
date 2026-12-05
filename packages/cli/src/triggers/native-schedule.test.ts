@@ -1,13 +1,25 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
+import * as fsPromises from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { archonHomeIdentity } from '@archon/paths/home-identity';
 import { removeTempTree } from '@archon/paths/test-utils';
 import {
   inspectNativeSchedule,
   installNativeSchedule,
+  scheduleLabel,
   listNativeSchedules,
   NativeScheduleUnsupportedError,
   removeNativeSchedule,
@@ -39,6 +51,7 @@ function config(overrides: Partial<NativeScheduleConfig> = {}): NativeScheduleCo
     schedule: { intervalSeconds: 37, runAtLoad: false },
     output: 'log',
     removeCommand: 'archon trigger schedule remove --config /tmp/a&b.json',
+    installCommand: 'archon trigger schedule install --config /tmp/a&b.json',
     ...overrides,
   };
 }
@@ -380,6 +393,7 @@ describe('systemd user timer', () => {
 });
 
 describe('Task Scheduler', () => {
+  const launcher = ['C:\\Program Files\\archon\\archon.exe'] as const;
   const windowsJob = (overrides: Partial<NativeScheduleConfig> = {}) =>
     config({
       programArguments: [
@@ -416,7 +430,7 @@ describe('Task Scheduler', () => {
 
   it('renders a task that repeats in whole minutes, never overlaps and runs on battery', () => {
     const job = scheduledJob(windowsJob({ archonHome: 'C:\\home' }), 'win32');
-    const xml = renderTaskDefinition(job, 'DOMAIN\\me');
+    const xml = renderTaskDefinition(job, 'DOMAIN\\me', launcher);
     expect(xml).toContain('<Interval>PT5M</Interval>');
     expect(xml).toContain('<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>');
     expect(xml).toContain('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>');
@@ -424,11 +438,16 @@ describe('Task Scheduler', () => {
     expect(xml).toContain('<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>');
     expect(xml).toContain('<LogonTrigger><UserId>DOMAIN\\me</UserId>');
     expect(xml).toContain('<LogonType>InteractiveToken</LogonType>');
-    expect(xml).toContain(`/c ""C:\\home${join('/schedules', `${LABEL}.cmd`)}""`);
+    // The wrapper runs through the launcher, whose own console has no window.
+    expect(xml).toContain('<Command>%SystemRoot%\\System32\\conhost.exe</Command>');
+    expect(xml).toContain(
+      `<Arguments>--headless &quot;C:\\Program Files\\archon\\archon.exe&quot; &quot;--internal-schedule-launch&quot; &quot;C:\\home${join('/schedules', `${LABEL}.cmd`)}&quot;</Arguments>`
+    );
     expect(
       renderTaskDefinition(
         scheduledJob(windowsJob({ schedule: { intervalSeconds: 60, runAtLoad: false } }), 'win32'),
-        'me'
+        'me',
+        launcher
       )
     ).not.toContain('LogonTrigger');
 
@@ -436,20 +455,36 @@ describe('Task Scheduler', () => {
       expect(() =>
         renderTaskDefinition(
           scheduledJob(windowsJob({ schedule: { intervalSeconds, runAtLoad: false } }), 'win32'),
-          'me'
+          'me',
+          launcher
         )
       ).toThrow(`${String(intervalSeconds)} seconds`);
     }
     expect(() =>
-      renderTaskDefinition(scheduledJob(windowsJob({ archonHome: 'C:\\%TEMP%' }), 'win32'), 'me')
+      renderTaskDefinition(
+        scheduledJob(windowsJob({ archonHome: 'C:\\%TEMP%' }), 'win32'),
+        'me',
+        launcher
+      )
     ).toThrow('%');
+    // Task Scheduler expands %NAME% in the launcher's path too, and cmd cannot quote a `"`.
+    const otherJob = scheduledJob(windowsJob(), 'win32');
+    expect(() => renderTaskDefinition(otherJob, 'me', ['C:\\%USERNAME%\\archon.exe'])).toThrow('%');
+    expect(() => renderTaskDefinition(otherJob, 'me', ['C:\\a"b\\archon.exe'])).toThrow(
+      'double quote'
+    );
   });
 
   it('installs, reports and removes the task and its two files, keeping the log', async () => {
     const archonHome = await scratchDirectory();
     const job = windowsJob({ archonHome });
     const { commands, runCommand } = recorder();
-    const win32 = { platform: 'win32' as const, windowsUserId: 'me', runCommand };
+    const win32 = {
+      platform: 'win32' as const,
+      windowsUserId: 'me',
+      windowsLauncher: launcher,
+      runCommand,
+    };
     const schedules = join(archonHome, 'schedules');
     const xml = join(schedules, `${LABEL}.xml`);
     const task = `\\Archon\\${LABEL}`;
@@ -462,7 +497,7 @@ describe('Task Scheduler', () => {
     const definition = await readFile(xml);
     expect([...definition.subarray(0, 2)]).toEqual([0xff, 0xfe]);
     expect(definition.subarray(2).toString('utf16le')).toBe(
-      renderTaskDefinition(scheduledJob(job, 'win32'), 'me')
+      renderTaskDefinition(scheduledJob(job, 'win32'), 'me', launcher)
     );
     expect(await readFile(join(schedules, `${LABEL}.cmd`), 'utf8')).toBe(
       renderTaskWrapper(scheduledJob(job, 'win32'))
@@ -567,7 +602,7 @@ describe('reading installed jobs back', () => {
       expect(await listNativeSchedules(archonHome, scheduler)).toEqual([
         expect.objectContaining({ label: LABEL, archonHome, programArguments }),
       ]);
-      // ARCHON_HOME is taken as written; another spelling of the same home finds the job.
+      // A job an older version recorded under another spelling of the home is still listed.
       expect(await listNativeSchedules(`${archonHome}/`, scheduler)).toEqual([
         expect.objectContaining({ label: LABEL }),
       ]);
@@ -645,10 +680,19 @@ describe('workflow wake native schedule', () => {
   itOnPosixHost(
     'installs the generated wake argv, preserves configuration and removes only that job',
     async () => {
-      const { workflowWakeScheduleConfig } = await import('../commands/workflow-continuations');
+      const { workflowWakeScheduleConfig } = await import('../commands/wake-schedule');
       const generated = workflowWakeScheduleConfig(5);
       const originalId = generated.id;
       expect(workflowWakeScheduleConfig(10).id).toBe(originalId);
+      // A second install on the machine gets its own job.
+      const home = process.env.ARCHON_HOME;
+      process.env.ARCHON_HOME = await scratchDirectory();
+      try {
+        expect(workflowWakeScheduleConfig(5).id).not.toBe(originalId);
+      } finally {
+        if (home === undefined) delete process.env.ARCHON_HOME;
+        else process.env.ARCHON_HOME = home;
+      }
       expect(generated.programArguments.slice(-4)).toEqual([
         'workflow',
         'wake',
@@ -657,7 +701,7 @@ describe('workflow wake native schedule', () => {
       ]);
       expect(generated.programArguments[0]).toBe(process.execPath);
       expect(generated.programArguments[1]).toBe(resolve(process.argv[1]));
-      expect(generated.workingDirectory).toBe(generated.archonHome);
+      expect(generated.workingDirectory).toBe(archonHomeIdentity(generated.archonHome));
       expect(generated.path).toBe(process.env.PATH ?? '');
       expect(generated.output).toBe('discard');
       const directory = await scratchDirectory();
@@ -684,6 +728,48 @@ describe('workflow wake native schedule', () => {
       expect(await removeNativeSchedule(generated, runtime)).toBe(false);
     }
   );
+
+  it('installs on Windows as a one-minute task whose watcher writes nowhere, and removes only it', async () => {
+    const { defaultWakeIntervalSeconds, workflowWakeScheduleConfig } = await import(
+      '../commands/wake-schedule'
+    );
+    const job = {
+      ...workflowWakeScheduleConfig(defaultWakeIntervalSeconds('win32')),
+      archonHome: await scratchDirectory(),
+    };
+    const { commands, runCommand } = recorder();
+    const win32 = {
+      platform: 'win32' as const,
+      windowsUserId: 'me',
+      windowsLauncher: ['C:\\Program Files\\archon\\archon.exe'] as const,
+      runCommand,
+    };
+    const label = `com.archon.trigger.${job.id}`;
+    const task = `\\Archon\\${label}`;
+    const schedules = join(job.archonHome, 'schedules');
+
+    const { path } = await installNativeSchedule(job, win32);
+    expect(path).toBe(join(schedules, `${label}.xml`));
+    expect(commands).toEqual([
+      ['schtasks.exe', '/Create', '/TN', task, '/XML', path, '/F'],
+      ['schtasks.exe', '/Run', '/TN', task],
+    ]);
+    const definition = (await readFile(path)).subarray(2).toString('utf16le');
+    expect(definition).toContain('<Interval>PT1M</Interval>');
+    expect(definition).toContain('<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>');
+    expect(await readFile(join(schedules, `${label}.cmd`), 'utf8')).toContain(
+      '"workflow" "wake" "--watch" "--json") >nul 2>&1'
+    );
+    expect(await inspectNativeSchedule(job, win32)).toMatchObject({ path, registered: true });
+
+    commands.length = 0;
+    expect(await removeNativeSchedule(job, win32)).toBe(true);
+    expect(commands).toEqual([
+      ['schtasks.exe', '/Query', '/TN', task],
+      ['schtasks.exe', '/Delete', '/TN', task, '/F'],
+    ]);
+    expect(await readdir(schedules)).toEqual([]);
+  });
 });
 
 describe('isolation cleanup native schedule', () => {
@@ -698,7 +784,7 @@ describe('isolation cleanup native schedule', () => {
       });
       expect(isolationCleanupScheduleConfig(60, { ARCHON_HOME: archonHome }).id).toBe(generated.id);
       expect(generated.programArguments.slice(-3)).toEqual(['isolation', 'cleanup', '--merged']);
-      expect(generated.workingDirectory).toBe(generated.archonHome);
+      expect(generated.workingDirectory).toBe(archonHomeIdentity(generated.archonHome));
       expect(generated.schedule).toEqual({ intervalSeconds: 21600, runAtLoad: true });
       expect(generated.output).toBe('log');
 
@@ -720,4 +806,64 @@ describe('isolation cleanup native schedule', () => {
       expect(await inspectNativeSchedule(generated, runtime)).toBeUndefined();
     }
   );
+
+  itOnPosixHost('names one job per home under any spelling of it', async () => {
+    const { isolationCleanupScheduleConfig } = await import('../commands/isolation-schedule');
+    const root = await realpath(await scratchDirectory());
+    const archonHome = join(root, 'home');
+    const alias = join(root, 'home-link');
+    await mkdir(archonHome);
+    await symlink(archonHome, alias);
+    const generatedEvery = (interval: number, ARCHON_HOME: string) =>
+      isolationCleanupScheduleConfig(interval, { ARCHON_HOME, PATH: '/usr/bin' });
+    const generated = (ARCHON_HOME: string) => generatedEvery(3600, ARCHON_HOME);
+    const { id } = generated(archonHome);
+    expect([`${archonHome}/`, alias].map(spelling => generated(spelling).id)).toEqual([id, id]);
+    expect(generated(join(root, 'other')).id).not.toBe(id);
+
+    const units = join(root, 'units');
+    const runtime = {
+      platform: 'linux' as const,
+      systemdUserDirectory: units,
+      runCommand: recorder().runCommand,
+    };
+    const installed = await installNativeSchedule(generated(alias), runtime);
+    // The job records ARCHON_HOME as spelled at install, not the home's real path.
+    expect(await readFile(join(units, `${scheduleLabel(id)}.service`), 'utf8')).toContain(
+      `Environment="ARCHON_HOME=${alias}"`
+    );
+    const files = await readdir(units);
+    // So another spelling is a different job: refused, naming the installed spelling and the
+    // commands that replace it, and never a second job.
+    // Another interval as well: the timer file differs before the service that records the
+    // home, and the refusal still names the installed home, from the bytes it read once.
+    const service = join(units, `${scheduleLabel(id)}.service`);
+    const reads = spyOn(fsPromises, 'readFile');
+    let refusal: string;
+    let serviceReads: number;
+    try {
+      refusal = await installNativeSchedule(generatedEvery(7200, archonHome), runtime).then(
+        () => '',
+        (error: unknown) => (error as Error).message
+      );
+      // Counted before mockRestore, which clears the recorded calls.
+      serviceReads = reads.mock.calls.filter(([file]) => String(file) === service).length;
+    } finally {
+      reads.mockRestore();
+    }
+    expect(serviceReads).toBe(1);
+    expect(refusal).toContain(
+      `It was installed with ARCHON_HOME ${alias}; this install would record ${archonHome}.`
+    );
+    expect([...refusal.matchAll(/\(`([^`]+)`\)/g)].map(match => match[1])).toEqual([
+      'archon isolation cleanup schedule remove',
+      'archon isolation cleanup schedule install --interval 7200',
+    ]);
+    expect(await readdir(units)).toEqual(files);
+    expect(await inspectNativeSchedule(generated(archonHome), runtime)).toMatchObject({
+      path: installed.path,
+    });
+    expect(await removeNativeSchedule(generated(`${archonHome}/`), runtime)).toBe(true);
+    expect(await readdir(units)).toEqual([]);
+  });
 });

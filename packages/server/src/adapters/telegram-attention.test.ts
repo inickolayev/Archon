@@ -33,6 +33,7 @@ function gateNotice(overrides: Partial<WorkflowRun> = {}): AttentionNotice {
       parent_run_id: null,
       adopted_from_run_id: null,
       output_root: null,
+      files_retired_at: null,
       checkout_baseline: null,
       item_id: null,
       ...overrides,

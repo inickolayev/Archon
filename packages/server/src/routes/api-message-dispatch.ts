@@ -51,17 +51,17 @@ export function createOrchestratorDispatch(
     message: string,
     extraContext: Omit<HandleMessageContext, 'isolationHints'>,
     filesToCleanup?: AttachedFile[]
-  ): Promise<{ accepted: boolean; status: string }> {
+  ): Promise<{ accepted: boolean; status: string; turnId: string }> {
     // A conversation born in Telegram is answered in Telegram too, even when
     // the question was typed in the browser — the person on the phone must not
     // be left staring at their own unanswered message. The web delivery is
     // unconditional; the mirror is best effort and only ever logged.
     const telegramMirror = await resolveTelegramMirror(conversationId, getTelegramAdapter);
 
-    const result = await lockManager.acquireLock(conversationId, async () => {
-      // Emit lock:true at handler start so the UI knows processing has begun.
-      // Fire-and-forget — if no SSE stream is connected yet, the event is buffered.
-      webAdapter.emitLockEvent(conversationId, true);
+    const result = await lockManager.acquireLock(conversationId, async (signal, turnId) => {
+      // Emit lock:true at handler start so the UI knows processing has begun, and which
+      // turn a Stop names. Fire-and-forget: with no SSE stream connected yet, it is buffered.
+      webAdapter.emitLockEvent(conversationId, true, turnId);
       try {
         const deliverTo =
           telegramMirror === null
@@ -72,6 +72,7 @@ export function createOrchestratorDispatch(
         await handleMessage(deliverTo, conversationId, message, {
           isolationHints: { workflowType: 'thread', workflowId: conversationId },
           ...extraContext,
+          abortSignal: signal,
         });
       } catch (error) {
         getLog().error({ err: error, conversationId }, 'handle_message_failed');
@@ -131,7 +132,7 @@ export function createOrchestratorDispatch(
       webAdapter.emitLockEvent(conversationId, true);
     }
 
-    return { accepted: true, status: result.status };
+    return { accepted: true, status: result.status, turnId: result.turnId };
   };
 }
 

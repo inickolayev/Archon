@@ -27,10 +27,15 @@ import {
 } from './discovery';
 import { normalizeHost, type ForgePluginConfig } from './plugin-config';
 import { runPluginProcess, type PluginProcessResult } from './plugin-process';
+export { FORGE_PLUGIN_TIMEOUT_MS } from './plugin-process';
 import { selectCredential } from './credentials';
 import { GH_DOTCOM_TOKEN_KEYS } from '@archon/paths/github-token-env';
 import { parseRemoteUrl } from './remote-url';
-import { httpsDefaultPortRemoteHost, matchesForgeOperationResponse } from './response-match';
+import {
+  httpsDefaultPortRemoteHost,
+  matchesForgeOperationResponse,
+  mismatchedResultField,
+} from './response-match';
 
 export type ForgeOperationAudit = z.infer<typeof forgeOperationAuditSchema>;
 export interface ForgeDispatchResult {
@@ -155,6 +160,13 @@ interface DispatchOptions {
   config?: ForgePluginConfig;
   env?: NodeJS.ProcessEnv;
   credentialEnv?: NodeJS.ProcessEnv;
+  /**
+   * `credentialEnv` is a run environment Archon resolved, so a GitHub App refresh runs the
+   * `gh` shim on its PATH with its App markers. By default the refresh runs in `env`: a
+   * caller such as `archon forge` layers the repository's `.archon/.env` into
+   * `credentialEnv`, and that layer must not pick the executable or the App's port.
+   */
+  appRefreshInCredentialEnv?: boolean;
   discovery?: PluginDiscovery;
   /** Passed to `discoverPlugins`; the host owns where installed plugins live. */
   pluginsDir?: string;
@@ -335,9 +347,6 @@ function refuseBeforeRun(request: ForgeRequest, metadata: PluginMetadata): Forge
     };
   }
   if (request.op !== 'pr.merge') return undefined;
-  if (!request.conditions.head) {
-    return { kind: 'invalid_request', message: 'A merge requires the approved head condition' };
-  }
   const enforced = metadata.mutationConditions?.['pr.merge'];
   if (
     Object.keys(request.conditions).some(key => !enforced?.some(condition => condition === key))
@@ -358,7 +367,14 @@ function pluginCredential(
 ): Promise<OperationCredential> {
   const env = options.env ?? process.env;
   const { names, github } = credentialEnvNames(plugin, discovery, selectedHost);
-  return selectCredential(names, github, selectedHost, options.credentialEnv ?? env, env);
+  return selectCredential(
+    names,
+    github,
+    selectedHost,
+    options.credentialEnv ?? env,
+    env,
+    options.appRefreshInCredentialEnv
+  );
 }
 
 /**
@@ -473,7 +489,7 @@ export async function checkForgeAccess(
           kind: 'unsupported_op',
           message: `plugin ${name} ${version} does not support ${unsupported.join(', ')}`,
         },
-        plugin.metadata
+        plugin
       ),
       unsupported,
     };
@@ -483,7 +499,7 @@ export async function checkForgeAccess(
   if (credential.kind === 'missing') {
     return refused(
       { kind: 'no_credential', message: credential.message },
-      plugin.metadata,
+      plugin,
       credentialEnvNames(plugin, discovery, host).override
     );
   }
@@ -576,20 +592,68 @@ type PreReadRefusalKind = Exclude<ForgeAccessRefusalKind, 'authorization' | 'not
 /** A refusal the operator fixes, with their next step: the plugin's text, else forge's. */
 function refused(
   error: ForgeError & { kind: PreReadRefusalKind },
-  metadata?: PluginMetadata,
+  plugin?: DiscoveredPlugin,
   tokenEnvOverride?: string
 ): Extract<ForgeAccessCheck, { ok: false }> {
-  return { ok: false, error, remedy: remedy(error.kind, metadata, tokenEnvOverride) };
+  return { ok: false, error, remedy: remedy(error.kind, plugin, tokenEnvOverride) };
+}
+
+/** Where a dispatch of an operation on a repository reads its credential from. */
+export interface RepoCredentialSource {
+  /**
+   * The repository's own host, as the plugin is asked to reach it, such as `github.com` or
+   * `github.com:443`. Where a credential is sent depends on this, not on the claim.
+   */
+  repository: string;
+  /** The claim whose plugin serves the repository; it chooses the plugin and the names. */
+  claim: string;
+  plugin: DiscoveredPlugin;
+  /** The variables the credential is read from, in the order dispatch tries them. */
+  names: readonly string[];
+  /** The `token_env` from Archon's config that replaced the plugin's own names, if any. */
+  override?: string;
+}
+
+/**
+ * The plugin and credential variables a dispatch of an operation on `repo` selects, so a
+ * caller that builds the credential environment fills exactly the names dispatch reads.
+ * `undefined` when no plugin claims the repository.
+ */
+export function repoCredentialSource(
+  repo: RepoRef,
+  discovery: PluginDiscovery
+): RepoCredentialSource | undefined {
+  const repository = normalizeHost(repo.host);
+  const claim = repoClaim(repo, repository);
+  const plugin = discovery.byHost.get(claim);
+  if (plugin === undefined) return undefined;
+  const { names, override } = credentialEnvNames(plugin, discovery, claim);
+  return { repository, claim, plugin, names, ...(override ? { override } : {}) };
+}
+
+/**
+ * The operator's next step for an `unsupported_op` or `no_credential` refusal of a read of
+ * `repo`: the one `checkForgeAccess` gives for the plugin and credential that read selects.
+ */
+export function readRefusalRemedy(
+  kind: Extract<PreReadRefusalKind, 'unsupported_op' | 'no_credential'>,
+  repo: RepoRef,
+  discovery: PluginDiscovery
+): string | undefined {
+  const source = repoCredentialSource(repo, discovery);
+  if (source === undefined) return undefined;
+  return remedy(kind, source.plugin, kind === 'no_credential' ? source.override : undefined);
 }
 
 function remedy(
   kind: PreReadRefusalKind,
-  metadata: PluginMetadata | undefined,
+  plugin: DiscoveredPlugin | undefined,
   tokenEnvOverride: string | undefined
 ): string {
-  if (kind === 'no_plugin_for_host' || metadata === undefined) {
-    return "Install a forge plugin that claims this host with `archon plugin add`, or map the host to an installed plugin under `forge.hosts` in Archon's config.";
+  if (kind === 'no_plugin_for_host' || plugin === undefined) {
+    return "Install a forge plugin that claims this host with `archon plugin add <owner/repo[/path][@tag]>`, or map the host to an installed plugin under `forge.hosts` in Archon's config.";
   }
+  const { metadata } = plugin;
   // The plugin's own text names the variables it declares, which a configured token_env replaces.
   if (kind === 'no_credential' && tokenEnvOverride) {
     return `Set ${tokenEnvOverride}, the token_env Archon's config names for plugin ${metadata.name}, in Archon's env file or the run's environment.`;
@@ -597,8 +661,28 @@ function remedy(
   const own = metadata.remedies?.[kind];
   if (own) return own;
   return kind === 'unsupported_op'
-    ? `Update plugin ${metadata.name} (installed ${metadata.version}) with \`archon plugin update\`; \`archon plugin list\` shows what is installed.`
+    ? replacePluginStep(plugin)
     : `Supply the credential plugin ${metadata.name} reads${metadata.token_env.length > 0 ? ` (${metadata.token_env.join(', ')})` : ''} in Archon's env file or the run's environment.`;
+}
+
+/**
+ * How the operator gets a plugin version that serves a missing operation. Forge reads
+ * no receipts, so it cannot tell whether `archon plugin add` owns what runs; it names
+ * what runs and leaves ownership to `archon plugin list`, which shows each forge
+ * receipt's executable. A configured entry's args are not echoed: they may hold a secret.
+ */
+function replacePluginStep({ metadata, origin, command }: DiscoveredPlugin): string {
+  const plugin = `plugin ${metadata.name} ${metadata.version}`;
+  const owned =
+    "if `archon plugin list` shows a forge receipt for it, run `archon plugin update <id>` with that receipt's id, or the repair command the list prints for it; otherwise replace it with a version that supports the operation.";
+  switch (origin) {
+    case 'scanned':
+      return `Update ${command}, which runs ${plugin}: ${owned}`;
+    case 'configured':
+      return `Update the executable or script that the \`forge\` entry for ${plugin} in Archon's config runs: ${owned}`;
+    case 'source':
+      return `Update Archon: this source checkout runs ${plugin}, so a newer revision is where a version that supports the operation comes from.`;
+  }
 }
 
 async function runOperation(
@@ -637,9 +721,13 @@ async function runOperation(
     response.value.ok !== (outcome.exitCode === 0) ||
     !matchesForgeOperationResponse(request, response.value, plugin.metadata, hosts.repository)
   ) {
+    const field = mismatchedResultField(request, response.value);
     return errorResponse(
       request,
-      { kind: 'invalid_response', message: 'forge plugin returned an invalid response' },
+      {
+        kind: 'invalid_response',
+        message: `forge plugin returned an invalid response${field ? `: result field \`${field}\` does not answer the request` : ''}`,
+      },
       lost
     );
   }

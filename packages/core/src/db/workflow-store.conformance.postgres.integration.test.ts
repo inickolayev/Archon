@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { resourceStartFixtures } from '@archon/workflows/store-conformance';
-import { executionClaim } from '@archon/workflows/store';
+import { executionClaim, type IWorkflowStore } from '@archon/workflows/store';
 import { workflowPathPriorityTime } from '@archon/workflows/workflow-path-lock';
 import {
   describeWorkflowStoreConformance,
@@ -15,7 +15,10 @@ import {
   makeSqlConformanceHarness,
   describeSqlStatusReadConformance,
 } from './workflow-store.conformance-harness';
+import { describeRunItemListingConformance } from './workflow-run-listing.conformance-harness';
 import { describeItemLandingConformance } from './item-landings.conformance-harness';
+import { describeItemChangeConformance } from './item-changes.conformance-harness';
+import { describeItemPriorityConformance } from './item-priorities.conformance-harness';
 import { describeItemLinkConformance } from './item-links.conformance-harness';
 import {
   describeLinkedStartConformance,
@@ -25,6 +28,19 @@ import {
 } from './linked-starts.conformance-harness';
 import { describeSqlItemAskStartConformance } from './item-ask-starts.conformance';
 import { describeSqlItemAskConformance } from './item-asks.conformance';
+import { describeSqlRunDeleteConformance } from './workflow-run-delete.conformance';
+import {
+  describeSqlRunEventRetentionConformance,
+  replyChunk,
+} from './run-event-retention.conformance';
+import { describeSqlItemStopConformance } from './item-stops.conformance';
+import {
+  describePostgresItemEndOverlap,
+  describeSqlItemEndConformance,
+} from './item-ends.conformance';
+import { describeSqlStartLimitConformance } from './start-limits.conformance';
+import { describeSqlLaunchRecordConformance } from './launch-records.conformance';
+import { describeSqlChildItemRefusalConformance } from './child-item-refusal.conformance';
 import {
   HEAD,
   accept,
@@ -37,6 +53,7 @@ import {
 } from './item-waits.conformance';
 import { PostgresAdapter, postgresDialect } from './adapters/postgres';
 import { getSchemaSQL } from './bundled-schema';
+import { endPgPool } from '../test/end-pg-pool';
 import type { ItemAsk } from '@archon/workflows/schemas/item-ask';
 
 const baseUrl = process.env.ARCHON_TEST_PG_URL;
@@ -336,8 +353,11 @@ describe.skipIf(!baseUrl)('scratch PostgreSQL', () => {
   }
 
   describeSqlStatusReadConformance(makeHarness);
+  describeRunItemListingConformance(makeHarness);
   describeItemLinkConformance(makeHarness);
   describeItemLandingConformance(makeHarness);
+  describeItemChangeConformance(makeHarness);
+  describeItemPriorityConformance(makeHarness);
   describeLinkedStartConformance(makeHarness);
   test('a linked start and an unlink of its link are ordered: the unlink waits for the completion', async () => {
     const harness = await makeHarness();
@@ -403,7 +423,172 @@ describe.skipIf(!baseUrl)('scratch PostgreSQL', () => {
   });
   describeSqlItemAskConformance(makeHarness);
   describeSqlItemWaitConformance(makeHarness);
+  describeSqlItemStopConformance(makeHarness);
+  describeSqlItemEndConformance(makeHarness);
+  describePostgresItemEndOverlap(makeHarness);
   describeSqlItemAskStartConformance(makeHarness);
+  describeSqlRunDeleteConformance(makeHarness);
+  describeSqlRunEventRetentionConformance(makeHarness);
+  describeSqlStartLimitConformance(makeHarness);
+  describeSqlLaunchRecordConformance(makeHarness);
+  describeSqlChildItemRefusalConformance(makeHarness);
+  // Each claim locks the rows it selects, so a resume committed while it waits leaves the
+  // row failing the claim's guards and nothing is claimed.
+  test.each([
+    {
+      claim: 'age cleanup',
+      start: (store: IWorkflowStore) =>
+        store.deleteOldWorkflowRuns(7).then(({ runs }) => runs.map(run => run.id)),
+    },
+    {
+      claim: 'run-file retirement',
+      start: (store: IWorkflowStore, id: string) =>
+        store.retireRunFiles([id], 7).then(({ runIds }) => runIds),
+    },
+  ])('$claim does not claim a run that resumes while it selects it', async ({ start }) => {
+    const harness = await makeHarness();
+    const gate = new Pool({ connectionString: harness.url, max: 1 });
+    let gateOpen = false;
+    try {
+      const { db, store } = harness;
+      const run = await store.createWorkflowRun({ workflow_name: 'old', user_message: '' });
+      await store.claimPendingWorkflowRun(run.id);
+      await store.failWorkflowRun(run.id, 'failed');
+      const old = new Date(Date.now() - 10 * 86_400_000);
+      await harness.backdate(run.id, {
+        started_at: old,
+        active_phase_started_at: old,
+        completed_at: old,
+      });
+      const events = await store.listWorkflowEvents(run.id);
+      expect(events.length).toBeGreaterThan(0);
+
+      // A resume that has written its row but not committed, as cleanup starts.
+      await gate.query('BEGIN');
+      gateOpen = true;
+      await gate.query("UPDATE remote_agent_workflow_runs SET status = 'running' WHERE id = $1", [
+        run.id,
+      ]);
+      const claimed = start(store, run.id);
+      for (let tries = 0; ; tries++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND wait_event_type = 'Lock'`
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= 1) break;
+        if (tries > 200) throw new Error('Expected the claim to wait on the resumed row');
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      await gate.query('COMMIT');
+      gateOpen = false;
+
+      expect(await claimed).toEqual([]);
+      const after = await store.getWorkflowRun(run.id);
+      expect(after?.status).toBe('running');
+      expect(after?.files_retired_at).toBeNull();
+      expect(await store.listWorkflowEvents(run.id)).toEqual(events);
+    } finally {
+      if (gateOpen) await gate.query('ROLLBACK');
+      await endPgPool(gate);
+      await harness.close();
+    }
+  });
+  test('event retention removes nothing from a run that resumes while retention selects it', async () => {
+    const harness = await makeHarness();
+    const gate = new Pool({ connectionString: harness.url, max: 1 });
+    let gateOpen = false;
+    try {
+      const { db, store } = harness;
+      const run = await store.createWorkflowRun({ workflow_name: 'old', user_message: '' });
+      await store.claimPendingWorkflowRun(run.id);
+      await store.createWorkflowEvent(replyChunk(run.id));
+      await store.failWorkflowRun(run.id, 'failed');
+      const old = new Date(Date.now() - 10 * 86_400_000);
+      await harness.backdate(run.id, {
+        started_at: old,
+        active_phase_started_at: old,
+        completed_at: old,
+      });
+      const events = await store.listWorkflowEvents(run.id);
+      expect(await store.countRunEventsPastRetention(7)).toEqual({ kind: 'events', events: 1 });
+
+      // A resume that has written its row but not committed, as retention starts.
+      await gate.query('BEGIN');
+      gateOpen = true;
+      await gate.query("UPDATE remote_agent_workflow_runs SET status = 'running' WHERE id = $1", [
+        run.id,
+      ]);
+      const retention = store.deleteRunEventsPastRetention(7, { after: null, limit: 100 });
+      for (let tries = 0; ; tries++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND wait_event_type = 'Lock'`
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= 1) break;
+        if (tries > 200) throw new Error('Expected retention to wait on the resumed row');
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      await gate.query('COMMIT');
+      gateOpen = false;
+
+      expect(await retention).toMatchObject({ kind: 'events', events: 0 });
+      expect(await store.listWorkflowEvents(run.id)).toEqual(events);
+    } finally {
+      if (gateOpen) await gate.query('ROLLBACK');
+      await endPgPool(gate);
+      await harness.close();
+    }
+  });
+  test('two event retention passes that overlap count each removed row once', async () => {
+    const harness = await makeHarness();
+    const gate = new Pool({ connectionString: harness.url, max: 1 });
+    let gateOpen = false;
+    try {
+      const { db, store } = harness;
+      const run = await store.createWorkflowRun({ workflow_name: 'old', user_message: '' });
+      await store.claimPendingWorkflowRun(run.id);
+      for (let n = 1; n <= 3; n++) await store.createWorkflowEvent(replyChunk(run.id, n));
+      await store.completeWorkflowRun(run.id, { duration_ms: 1 });
+      const old = new Date(Date.now() - 10 * 86_400_000);
+      await harness.backdate(run.id, {
+        started_at: old,
+        active_phase_started_at: old,
+        completed_at: old,
+      });
+
+      // Hold the run row until both passes have selected its rows and wait on it.
+      await gate.query('BEGIN');
+      gateOpen = true;
+      await gate.query('SELECT id FROM remote_agent_workflow_runs WHERE id = $1 FOR UPDATE', [
+        run.id,
+      ]);
+      const passes = [
+        store.deleteRunEventsPastRetention(7, { after: null, limit: 100 }),
+        store.deleteRunEventsPastRetention(7, { after: null, limit: 100 }),
+      ];
+      for (let tries = 0; ; tries++) {
+        const waiting = await db.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND wait_event_type = 'Lock'`
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= 2) break;
+        if (tries > 200) throw new Error('Expected both passes to wait on the run row');
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      await gate.query('COMMIT');
+      gateOpen = false;
+
+      const removed = (await Promise.all(passes)).map(pass =>
+        pass.kind === 'events' ? pass.events : -1
+      );
+      expect(removed.reduce((sum, events) => sum + events, 0)).toBe(3);
+      expect(await store.countRunEventsPastRetention(7)).toEqual({ kind: 'events', events: 0 });
+    } finally {
+      if (gateOpen) await gate.query('ROLLBACK');
+      await endPgPool(gate);
+      await harness.close();
+    }
+  });
   test('two completions of one workflow on one item that overlap leave one open set: the later one', async () => {
     const harness = await makeHarness();
     // Holding the item row FOR UPDATE parks each completion at its ask insert, whose
@@ -491,7 +676,7 @@ describe.skipIf(!baseUrl)('scratch PostgreSQL', () => {
       ]);
     } finally {
       if (gateOpen) await gate.query('ROLLBACK');
-      await gate.end();
+      await endPgPool(gate);
       await harness.close();
     }
   });
@@ -538,7 +723,7 @@ describe.skipIf(!baseUrl)('scratch PostgreSQL', () => {
       expect((await harness.store.listOpenItemWaits()).map(wait => wait.about)).toEqual([HEAD]);
     } finally {
       if (gateOpen) await gate.query('ROLLBACK');
-      await gate.end();
+      await endPgPool(gate);
       await harness.close();
     }
   });
@@ -579,7 +764,7 @@ describe.skipIf(!baseUrl)('scratch PostgreSQL', () => {
       expect(outcomes.sort()).toEqual(['matched', 'unmatched']);
     } finally {
       if (gateOpen) await gate.query('ROLLBACK');
-      await gate.end();
+      await endPgPool(gate);
       await harness.close();
     }
   });

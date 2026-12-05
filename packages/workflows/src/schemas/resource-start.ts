@@ -6,8 +6,13 @@ import {
   entryReadsNeedLinkedItems,
   linkedReadsNoItemAnswers,
   runEndedInputSourceSchema,
+  wakeInputSourceSchema,
 } from './binding-input-source';
 import { itemLinkKindSchema } from './item-link';
+import { queuedItemRoleSchema } from './item-role';
+import { itemWaitSubjectSchema } from './item-wait';
+import { startOverridesField } from './start-overrides';
+import { handoffRefusalSchema } from './run-metadata';
 import { attentionOptionSchema } from './wait-node';
 import { ITEM_KEY_MAX_LENGTH, itemKeySchema, workflowRunOriginSchema } from './workflow-run';
 import {
@@ -23,16 +28,24 @@ export {
 } from './resource-name';
 
 const jsonObjectSchema = z.record(z.string(), jsonValueSchema);
+/**
+ * The launch keeps keys it does not know, so the in-place lane names the worktree lane's
+ * keys to refuse them: an in-place launch with a branch is wrong, not newer.
+ */
+const absent = z.never().optional();
 const preparedIsolationSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('in-place') }).strict(),
-  z
-    .object({
-      kind: z.literal('worktree'),
-      branch: z.string().min(1).optional(),
-      fromBranch: z.string().min(1).optional(),
-      baseOverride: z.string().min(1).optional(),
-    })
-    .strict(),
+  z.looseObject({
+    kind: z.literal('in-place'),
+    branch: absent,
+    fromBranch: absent,
+    baseOverride: absent,
+  }),
+  z.looseObject({
+    kind: z.literal('worktree'),
+    branch: z.string().min(1).optional(),
+    fromBranch: z.string().min(1).optional(),
+    baseOverride: z.string().min(1).optional(),
+  }),
 ]);
 
 const preparedRunShape = {
@@ -46,21 +59,17 @@ const preparedRunShape = {
 };
 // Only what the run row cannot carry: the origin, inputs and sealed run configuration
 // already live on `run`.
-const preparedExecutionSchema = z
-  .object({
-    cwd: z.string().min(1),
-    conversationId: z.string().min(1),
-    isolation: preparedIsolationSchema,
-  })
-  .strict();
+const preparedExecutionSchema = z.looseObject({
+  cwd: z.string().min(1),
+  conversationId: z.string().min(1),
+  isolation: preparedIsolationSchema,
+});
 
-const preparedWorkflowLaunchV2Schema = z
-  .object({
-    version: z.literal(2),
-    run: z.object({ ...preparedRunShape, origin: workflowRunOriginSchema.optional() }).strict(),
-    execution: preparedExecutionSchema,
-  })
-  .strict();
+const preparedWorkflowLaunchV2Schema = z.looseObject({
+  version: z.literal(2),
+  run: z.looseObject({ ...preparedRunShape, origin: workflowRunOriginSchema.loose().optional() }),
+  execution: preparedExecutionSchema,
+});
 
 /**
  * Launches written before runs could omit provenance. A queued one stays readable, and
@@ -69,16 +78,13 @@ const preparedWorkflowLaunchV2Schema = z
 const preparedWorkflowLaunchV1Schema = z
   .object({
     version: z.literal(1),
-    run: z
-      .object({
-        ...preparedRunShape,
-        conversation_id: z.string().min(1),
-        user_id: z.string().min(1),
-      })
-      .strict(),
+    run: z.object({
+      ...preparedRunShape,
+      conversation_id: z.string().min(1),
+      user_id: z.string().min(1),
+    }),
     execution: preparedExecutionSchema,
   })
-  .strict()
   .transform(
     ({ run: { conversation_id, user_id, ...run }, execution }): PreparedWorkflowLaunch => ({
       version: 2,
@@ -115,10 +121,21 @@ export function readAdmissionCheckoutGuard(launch: PreparedWorkflowLaunch): bool
 
 /** Run metadata key naming the receipt binding that requested a resource start. */
 export const RESOURCE_START_METADATA_KEY = 'resource_start';
-export const resourceStartReceiptOriginSchema = z
-  .object({ receiptId: z.string().uuid(), bindingId: z.string().min(1) })
-  .strict();
+export const resourceStartReceiptOriginSchema = z.object({
+  receiptId: z.string().uuid(),
+  bindingId: z.string().min(1),
+});
 export type ResourceStartRunMetadata = z.infer<typeof resourceStartReceiptOriginSchema>;
+
+/** The receipt and binding that requested this run's start, from its `resource_start` metadata. */
+export function readResourceStartOrigin(
+  metadata: Readonly<Record<string, unknown>> | undefined
+): ResourceStartRunMetadata | undefined {
+  const origin = resourceStartReceiptOriginSchema.safeParse(
+    metadata?.[RESOURCE_START_METADATA_KEY]
+  );
+  return origin.success ? origin.data : undefined;
+}
 
 /**
  * The receipt that requested this run's start, from its `resource_start` metadata.
@@ -127,10 +144,7 @@ export type ResourceStartRunMetadata = z.infer<typeof resourceStartReceiptOrigin
 export function readResourceStartReceiptId(
   metadata: Readonly<Record<string, unknown>> | undefined
 ): string | undefined {
-  const origin = resourceStartReceiptOriginSchema.safeParse(
-    metadata?.[RESOURCE_START_METADATA_KEY]
-  );
-  return origin.success ? origin.data.receiptId : undefined;
+  return readResourceStartOrigin(metadata)?.receiptId;
 }
 
 /**
@@ -230,7 +244,6 @@ const resourceBlockerSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('run'), id: z.string().uuid() }),
   z.object({ kind: z.literal('request'), id: z.string().uuid() }),
 ]);
-
 export const resourceStartDispositionSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('admitted'),
@@ -250,23 +263,28 @@ export const resourceStartDispositionSchema = z.discriminatedUnion('status', [
 ]);
 /**
  * A start on an item still waiting for capacity, as the item read lists it. What it waits
- * behind is `ahead`: the queued starts of the same resource and host with an earlier queue
- * position, read when the item is read; at 0 it waits for a free slot on `resource`. A drain
- * admits one host's requests in queue order. It is queue order, not a promise; a start whose
- * checkout is held is passed over. The blocker a request recorded when it queued is not
- * listed: drains do not refresh it, so it soon names a start that has ended.
+ * behind is `ahead`: the queued starts of the same resource and host ahead of it in queue
+ * order (priority items' starts first, each group oldest first), read when the item is read;
+ * at 0 it waits for a free slot on `resource`. A drain admits one host's requests in queue
+ * order. It is not a promise; a start whose checkout is held is passed over. The blocker a
+ * request recorded when it queued is not listed: drains do not refresh it.
  * `workflow` is null when the stored launch does not read.
  */
 export const queuedItemStartSchema = z.object({
   requestId: z.string(),
   workflow: z.string().nullable(),
+  role: queuedItemRoleSchema,
   resource: z.string(),
   hostId: z.string(),
   queuedAt: z.string().datetime(),
   ahead: z.number().int().nonnegative(),
+  /**
+   * The first request queued ahead of it whose stored launch does not read, or null: admission
+   * keeps queue order, so nothing behind that request is admitted until it is withdrawn.
+   */
+  blockedBy: z.string().nullable(),
 });
 export type QueuedItemStart = z.infer<typeof queuedItemStartSchema>;
-
 /**
  * The install hold: while it is set, admission admits no new run from any source, and
  * every start it holds back waits for the lift. `setBy` is the CLI identity that set it.
@@ -301,10 +319,11 @@ export const sourceReceiptInputSchema = z
         id: z.string().min(1),
         display: z.string().min(1).optional(),
       })
-      .strict()
       .nullable(),
     /** The item this start is for. Every run the receipt starts belongs to it. */
     itemKey: itemKeySchema.optional(),
+    /** Give `itemKey` priority when the receipt is first accepted (`trigger fire --priority`). */
+    priority: z.literal(true).optional(),
   })
   .strict();
 export type SourceReceiptInput = z.infer<typeof sourceReceiptInputSchema>;
@@ -348,13 +367,11 @@ export function mappedItemKey(
  * `runId`. That is the ended run, or, when the ended run worked on a copy, the run the
  * copy was taken from, so a check's end hands on the build's branch and not its own.
  */
-export const checkoutHandoffSchema = z
-  .object({
-    runId: z.string().min(1),
-    branch: z.string().min(1),
-    commit: z.string().regex(/^[0-9a-f]{40,64}$/, 'Expected a full commit id'),
-  })
-  .strict();
+export const checkoutHandoffSchema = z.object({
+  runId: z.string().min(1),
+  branch: z.string().min(1),
+  commit: z.string().regex(/^[0-9a-f]{40,64}$/, 'Expected a full commit id'),
+});
 export type CheckoutHandoff = z.infer<typeof checkoutHandoffSchema>;
 
 /** The checkout a run left when it ended, read for a binding that takes it: the hand-off, or why there is none. */
@@ -370,9 +387,9 @@ export type EndedCheckout = z.infer<typeof endedCheckoutSchema>;
  * of its own cut at the hand-off's commit (a stage with `mutates_checkout: false`).
  */
 export const CHECKOUT_HANDOFF_METADATA_KEY = 'checkout_handoff';
-export const checkoutHandoffRunMetadataSchema = checkoutHandoffSchema
-  .extend({ lane: z.enum(['continue', 'copy']) })
-  .strict();
+export const checkoutHandoffRunMetadataSchema = checkoutHandoffSchema.extend({
+  lane: z.enum(['continue', 'copy']),
+});
 export type CheckoutHandoffRunMetadata = z.infer<typeof checkoutHandoffRunMetadataSchema>;
 
 /**
@@ -392,18 +409,31 @@ export function readCheckoutHandoff(run: {
 }
 
 /**
- * Run metadata key of a run that completed leaving asks while an asks-settled binding
- * with `checkout: "asking-run"` matched it: the checkout it left, read at completion, and
- * the worktree that holds it (the run's own, or for a run that worked on a copy, the one
- * its source left). The settling transaction and the started run's execution each refuse
- * the hand-off when that worktree is gone, so the checkout is never recreated.
+ * Run metadata key of the checkout a run left for the start that follows it later: a run
+ * that completed leaving asks while an asks-settled binding with `checkout: "asking-run"`
+ * matched it, or any run that completed leaving waits, which a wake binding with
+ * `checkout: "waiting-run"` may hand on (the name predates waits). It holds the checkout
+ * read at completion and the worktree that holds it (the run's own, or for a run that
+ * worked on a copy, the one its source left). The settling or waking transaction, and for
+ * asks the started run's execution, refuse the hand-off when that worktree is gone, so the
+ * checkout is never recreated.
  */
 export const ASKS_CHECKOUT_METADATA_KEY = 'asks_checkout';
 
-export const asksCheckoutSchema = z.union([
-  z.object({ handoff: checkoutHandoffSchema, worktree: z.string().min(1) }).strict(),
-  z.object({ refused: z.string().min(1) }).strict(),
-]);
+/**
+ * A record that carries `refused` is a refusal, whatever else it carries: its hand-off is
+ * never read, and a refusal without a valid reason does not parse.
+ */
+export const asksCheckoutSchema = z.preprocess(
+  value =>
+    typeof value === 'object' && value !== null && 'refused' in value
+      ? { refused: value.refused }
+      : value,
+  z.union([
+    z.object({ refused: z.string().min(1) }),
+    z.object({ handoff: checkoutHandoffSchema, worktree: z.string().min(1) }),
+  ])
+);
 export type AsksCheckout = z.infer<typeof asksCheckoutSchema>;
 
 /** The metadata that records an asking run's checkout. */
@@ -412,9 +442,10 @@ export function asksCheckoutMetadata(checkout: AsksCheckout): Record<string, Ask
 }
 
 /**
- * The checkout an asking run recorded, or undefined when it recorded none. A value that
- * does not parse reads as a refusal, not a throw: this runs inside the transaction that
- * closes an ask, and a throw there would refuse the operator's answer.
+ * The checkout an asking or waiting run recorded, or undefined when it recorded none. A
+ * value that does not parse reads as a refusal, not a throw: this runs inside the
+ * transaction that closes an ask or accepts a receipt, and a throw there would refuse the
+ * operator's answer or the event.
  */
 export function readAsksCheckout(run: {
   id: string;
@@ -434,10 +465,32 @@ export const bindingWakeSchema = z
     workflowName: z.string().min(1),
     wait: z.string().min(1),
     about: z.string().min(1),
+    subject: itemWaitSubjectSchema.optional(),
+    /** The item an observation of the wait is for, apart from any item the binding maps. */
+    observedItemKey: z.string().min(1).optional(),
     input: z.string().min(1).optional(),
+    inputs: z.record(z.string().min(1), wakeInputSourceSchema).optional(),
+    checkout: z.literal('waiting-run').optional(),
   })
   .strict();
 export type BindingWake = z.infer<typeof bindingWakeSchema>;
+
+/**
+ * `limit` on a binding: how many starts it may make on one item, counted under `name`.
+ * Only admitted starts and queued ones (a reserved start) count; a skipped, refused or
+ * withdrawn start does not. Every file of one pack binding shares the name, so they share
+ * one count. When a run of `resetOn` completes on the item the count starts again; without
+ * it the count never resets by itself. An asks-settled binding that `grants` the name
+ * allows one more start on that item each time it starts.
+ */
+export const startLimitSchema = z
+  .object({
+    name: z.string().min(1),
+    starts: z.number().int().positive(),
+    resetOn: z.string().min(1).optional(),
+  })
+  .strict();
+export type StartLimit = z.infer<typeof startLimitSchema>;
 
 export const resourceStartBindingIntentSchema = z
   .object({
@@ -487,9 +540,9 @@ export const resourceStartBindingIntentSchema = z
      */
     itemKey: itemKeySchema.optional(),
     /**
-     * The checkout a run-ended binding with `checkout: "ended-run"` or an asks-settled
-     * binding with `checkout: "asking-run"` hands the started run, recorded when the ended
-     * or asking run completed. Preparation decides the lane from it, not from
+     * The checkout a run-ended binding with `checkout: "ended-run"`, an asks-settled
+     * binding with `checkout: "asking-run"` or a wake binding with `checkout: "waiting-run"`
+     * hands the started run, recorded when the ended, asking or waiting run completed. Preparation decides the lane from it, not from
      * `launch.isolation`, which names the branch only for older binaries. Operator configs
      * omit this field. The SQL store never writes it into the `intent` column; see
      * `storableIntent` in core's start-receipt-writes.
@@ -498,18 +551,55 @@ export const resourceStartBindingIntentSchema = z
     /**
      * A source plugin's binding that wakes waiting work: the open wait `wait` a run of
      * `workflowName` left, on an item of the project this binding launches in, whose `about`
-     * is exactly this `about`. With `itemKey`, the item the event names, only a wait on that
-     * item matches; an event that names its subject (a review names its pull request) must
-     * set it, so another subject at the same commit wakes nothing here. The store resolves
+     * is exactly this `about`, and whose `subject` is the event's `subject`: an event about
+     * another subject at the same commit, or one that names none (a check), meets no wait
+     * that names one. With `itemKey`, the item the event names, only a wait on that item
+     * matches, and that one also when it names no subject. With `observedItemKey`, only the
+     * wait on the item an observation was for matches. The store resolves
      * the wake when it accepts the receipt, in the same transaction: a match closes the set
      * as met and the binding starts on the wait's item, with the met wait as event input
-     * `input` when set; anything else is recorded as not started, with why. It never
-     * reaches the `intent` column.
+     * `input` when set; anything else is recorded as not started, with why. `inputs` maps
+     * event inputs from the run that left the met wait (its own inputs) and from the item's
+     * answers, and `checkout: "waiting-run"` sets `checkoutFrom` to the checkout that run
+     * recorded when it completed; a value or checkout that cannot be read refuses the start
+     * and leaves the wait open. It never reaches the `intent` column.
      */
     wake: bindingWakeSchema.optional(),
+    /**
+     * How many times this binding may start its stage on one item; see `startLimitSchema`.
+     * A binding without it starts as often as it matches. Admission counts and refuses, in
+     * the transaction that admits. The SQL store keeps it out of the `intent` column, which
+     * older binaries parse strictly; see `storableIntent` in core's start-receipt-writes.
+     */
+    limit: startLimitSchema.optional(),
+    /**
+     * The name of a `limit` this binding's start raises by one on its item, once the start
+     * is admitted. Only an asks-settled binding grants: the answer that settles the asks is
+     * how an operator allows one more round. Kept out of the `intent` column like `limit`.
+     */
+    grants: z.string().min(1).optional(),
+    ...startOverridesField,
   })
   .strict();
 export type ResourceStartBindingIntent = z.infer<typeof resourceStartBindingIntentSchema>;
+
+/**
+ * `binding` handing its started run `handoff`, the checkout another run left, or unchanged
+ * without one. `launch.isolation` names the branch for an older binary, which reads no
+ * hand-off: it runs the stage on that branch or fails to check it out, never on the base
+ * branch.
+ */
+export function withCheckoutFrom<T extends Pick<ResourceStartBindingIntent, 'launch'>>(
+  binding: T,
+  handoff: CheckoutHandoff | undefined
+): T & { checkoutFrom?: CheckoutHandoff } {
+  if (handoff === undefined) return binding;
+  return {
+    ...binding,
+    launch: { ...binding.launch, isolation: { kind: 'worktree' as const, branch: handoff.branch } },
+    checkoutFrom: handoff,
+  };
+}
 
 /**
  * A binding refused at start because its pack's forge needs cannot be met: the pack and
@@ -559,6 +649,9 @@ const sourceReceiptAcceptanceBaseSchema = z
             bindingRevision: z.string().min(1).nullable(),
             status: startBindingPreparationStatusSchema.extract(['unmatched', 'rejected']),
             reason: z.string(),
+            refused: handoffRefusalSchema.optional(),
+            /** The item the binding maps the event to, when it got that far before refusing. */
+            itemKey: z.string().min(1).optional(),
           })
           .strict()
       )
@@ -750,6 +843,8 @@ export const triggerConfigSchema = z
       checkoutFrom: true,
       itemKey: true,
       wake: true,
+      // A binding file cannot choose the config and models of its starts.
+      startOverrides: true,
     }),
     item: itemMappingSchema.optional(),
     schedule: z
@@ -779,6 +874,10 @@ export const triggerConfigSchema = z
   .refine(config => config.item === undefined || config.on === undefined, {
     message: 'An on binding maps no item: its start is on the item of the run its event names',
     path: ['item'],
+  })
+  .refine(config => config.binding.grants === undefined || config.on?.asksSettled !== undefined, {
+    message: 'Only an asks-settled binding grants: an answer is how an operator allows one more',
+    path: ['binding', 'grants'],
   })
   // The engine picks the lane of a start on another run's checkout; a fixed one here
   // would contradict it.

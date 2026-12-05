@@ -244,7 +244,8 @@ export interface ChatTurnProperties extends TelemetryUsageProperties {
   provider?: string;
   /** Resolved model ref — passed through {@link sanitizeModelForTelemetry}. */
   model?: string;
-  outcome: 'completed' | 'failed';
+  /** `cancelled`: the operator stopped the turn while it was in flight. */
+  outcome: 'completed' | 'failed' | 'cancelled';
   durationMs?: number;
 }
 
@@ -264,7 +265,8 @@ export type WorkflowExitReason =
   | 'not_finalized'
   | 'process_terminated'
   | 'launch_failed'
-  | 'run_not_created';
+  | 'run_not_created'
+  | 'outcome_unknown';
 
 /** Why a run was cancelled — a fixed enum. Mirrored from `@archon/workflows`. */
 export type WorkflowCancelReason =
@@ -294,7 +296,8 @@ export type WorkflowErrorClass =
   | 'max_iterations'
   | 'child_failed'
   | 'cancelled'
-  | 'config';
+  | 'config'
+  | 'outcome_unknown';
 
 /** Closed set of DAG node types, mirrored from `@archon/workflows` schemas. */
 export type WorkflowNodeType =

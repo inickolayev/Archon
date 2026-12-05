@@ -1,32 +1,20 @@
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
 import { toPersistedMessageMetadata } from '@archon/core/types';
-import { cliProgramArguments } from '../utils/cli-program-arguments';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { z } from '@hono/zod-openapi';
-import { getArchonHome } from '@archon/paths';
 import {
   drainResourceStartHost,
+  findOrRegisterCodebase,
+  isPreparationStageFailure,
   ResourceStartDrainError,
   startAdmittedResourceStart,
 } from '@archon/core/workflows/resource-start-host';
 import type { StartedExecutor } from '@archon/core/workflows/start-executor';
-import {
-  getTriggersPath,
-  readOnBindings,
-  runEndedTriggerCheck,
-  type OnBinding,
-} from '@archon/core/workflows/run-ended';
-import { asksSettledTriggerCheck } from '@archon/core/workflows/asks-settled';
+import { getTriggersPath, triggerRevision } from '@archon/core/workflows/run-ended';
 import { registeredProjectKeyForPath } from '@archon/core/services/codebase-checkout-resolver';
-import { sanitizeCredentials } from '@archon/core/utils/credential-sanitizer';
-import {
-  collectCredentialValues,
-  redactCredentialValues,
-} from '@archon/paths/credential-redaction';
 import { observeStartExecutor } from '@archon/core/services/run-attention-watch';
-import { jsonValueSchema } from '@archon/workflows/output-ref';
+import { readRunItemId } from '@archon/workflows/item-of-run';
 import {
   awaitingExecution,
   SourceReceiptDigestConflictError,
@@ -36,15 +24,21 @@ import {
 import {
   describeInstallHold,
   mappedItemKey,
-  resourceStartBindingIntentSchema,
   RUN_SOURCE_ACTOR,
   requestingRun,
   type SourceReceiptInput,
   type TriggerConfig,
 } from '@archon/workflows/schemas/resource-start';
-import { assertItemKey, readWorkflowSourceState } from '@archon/workflows/schemas/workflow-run';
-import { FileStoreUnsupportedError } from '@archon/workflows/file-store';
+import {
+  assertItemOptions,
+  fireBindingFile,
+  fireStartOverrides,
+  readEventInputs,
+  type FireFlagOptions,
+} from './trigger-fire-flags';
+import { releaseQueuedLaunchSource } from '@archon/core/workflows/queued-launch-source';
 import { CLIAdapter } from '../adapters/cli-adapter';
+import { drainFailureReasons } from '../utils/install-hosts';
 import { writeJsonLine } from '../utils/stdout';
 import {
   claimDetachedRunProcessOwner,
@@ -52,32 +46,20 @@ import {
 } from '../utils/detached-run-control';
 import { registerOwnedRunTermination } from '../utils/owned-run-termination';
 import { addTriggerFile } from '../triggers/add-trigger-file';
-import {
-  inspectNativeSchedule,
-  installNativeSchedule,
-  removeNativeSchedule,
-  type NativeScheduleOptions,
-} from '../triggers/native-schedule';
-import { checkFireBindings, fireConfig } from '../triggers/fire-binding-check';
-import { resolveCliUserId } from './auth';
-import { loadConfig } from '@archon/core/config/config-loader';
+import type { NativeScheduleOptions } from '../triggers/native-schedule';
+import { fireConfig } from '../triggers/fire-binding-check';
+import { cliRunAsUser } from '../utils/cli-run-as';
 import { readCallingNode } from '../utils/calling-node';
 import { requestedBy } from '../utils/requested-by';
+import { checkTriggers } from './trigger-check';
+import { scheduleTimer } from './trigger-schedule';
 
 export { spawnAdmitted } from '../utils/spawn-admitted';
 
-/** A configuration a clock can start. One without `schedule` is fire-only and is not this. */
-type TimerTriggerConfig = TriggerConfig & {
-  schedule: NonNullable<TriggerConfig['schedule']>;
-};
 /** The input names a binding maps, for a message that tells the operator what to pass. */
 function mappedNames(inputs: Readonly<Record<string, unknown>> | undefined): string {
   const names = Object.keys(inputs ?? {});
   return names.length === 0 ? 'it maps none' : names.join(', ');
-}
-
-function isTimerConfig(config: TriggerConfig): config is TimerTriggerConfig {
-  return config.schedule !== undefined;
 }
 
 async function loadFireConfig(path: string): Promise<TriggerConfig> {
@@ -87,24 +69,6 @@ async function loadFireConfig(path: string): Promise<TriggerConfig> {
 async function assertKnownRunAsUser(host: WorkflowHost, config: TriggerConfig): Promise<void> {
   if (!(await host.records.users.getUserById(config.binding.runAsUserId)))
     throw new Error('Trigger binding names an unknown run-as user.');
-}
-
-/**
- * The messages behind drain failures, for the operator's terminal. The store keeps only
- * the failed stage because configuration and provider errors can carry credentials, so
- * the text is redacted with the same policy as subprocess output before it is shown.
- * Flattens the nested `AggregateError`s the drain builds, which carry no reason of their own.
- */
-export function drainFailureReasons(errors: readonly unknown[]): string {
-  const messages = (error: unknown): string[] =>
-    error instanceof AggregateError
-      ? error.errors.flatMap(messages)
-      : [error instanceof Error ? error.message : String(error)];
-  const credentials = collectCredentialValues(process.env);
-  return errors
-    .flatMap(messages)
-    .map(message => sanitizeCredentials(redactCredentialValues(message, credentials)))
-    .join('; ');
 }
 
 export function drainHost(
@@ -119,16 +83,11 @@ export function drainHost(
   });
 }
 
-type TriggerOptions = {
-  config?: string;
+type TriggerOptions = FireFlagOptions & {
   host?: string;
   owner?: string;
   yes?: boolean;
   limit?: string;
-  deliveryId?: string;
-  inputs?: string;
-  item?: string;
-  noItem?: boolean;
 };
 
 /**
@@ -141,12 +100,7 @@ export type TriggerDispatch = (
 ) => Promise<StartedExecutor | null>;
 
 async function triggerWhoami(host: WorkflowHost): Promise<void> {
-  const cliId = resolveCliUserId();
-  if (!cliId)
-    throw new Error('Could not determine your CLI identity. Set ARCHON_USER_ID or $USER.');
-  const user = await host.records.users.findOrCreateUserByPlatformIdentity('cli', cliId, cliId);
-  if (!user) throw new FileStoreUnsupportedError('trigger identities');
-  await writeJsonLine({ runAsUserId: user.id, cliIdentity: cliId });
+  await writeJsonLine(await cliRunAsUser(host.records.users));
 }
 
 /**
@@ -158,13 +112,15 @@ async function triggerWhoami(host: WorkflowHost): Promise<void> {
  * And `refusedBindings`: its bindings whose preparation failed or was refused, each with
  * the failed boundary and, for a refusal of the pack's forge needs, the reasons and remedies.
  * `hold` is the install hold when the receipt has a start it keeps (a binding not yet
- * prepared, or a queued request), else null.
+ * prepared, or a queued request), else null. `runLimit` is the run limit while one of the
+ * receipt's queued starts waits only for it (`RunLimitState.waiting`), else null.
  */
 async function triggerList(host: WorkflowHost, options: TriggerOptions): Promise<void> {
   const receipts = await host.deps.store.listStartReceipts(
     options.limit === undefined ? undefined : Number(options.limit)
   );
   const hold = await host.deps.store.getInstallHold();
+  const runLimit = await host.deps.store.getRunLimit();
   await writeJsonLine(
     await Promise.all(
       receipts.map(async receipt => {
@@ -181,6 +137,14 @@ async function triggerList(host: WorkflowHost, options: TriggerOptions): Promise
               forgeRefusal,
             })),
           hold: hold && bindings.some(heldBinding) ? hold : null,
+          // The limit is read before the receipt, so a start a drain admitted in between is
+          // still in `waiting`; only one that is still queued waits for it.
+          runLimit: bindings.some(
+            ({ requestStatus, disposition }) =>
+              requestStatus === 'queued' && runLimit?.waiting.includes(disposition?.requestId ?? '')
+          )
+            ? runLimit && { limit: runLimit.limit, live: runLimit.live }
+            : null,
         };
       })
     )
@@ -246,10 +210,8 @@ async function inheritedItemKey(
 ): Promise<string | undefined> {
   const caller = requestingRun(sourceActor);
   if (!caller) return undefined;
-  const root =
-    (await host.deps.store.getRunAncestry(caller.runId)).at(-1) ??
-    (await host.deps.store.getWorkflowRun(caller.runId));
-  const item = root?.item_id ? await host.deps.store.getItem(root.item_id) : null;
+  const itemId = await readRunItemId(host.deps.store, caller.runId);
+  const item = itemId === null ? null : await host.deps.store.getItem(itemId);
   if (!item) return undefined;
   const project = await registeredProjectKeyForPath(cwd, host.records.codebases);
   if (project === null)
@@ -263,16 +225,31 @@ async function inheritedItemKey(
   return item.key;
 }
 
-function assertItemOptions(options: TriggerOptions): void {
-  if (options.item === undefined) return;
-  if (options.noItem) throw new Error('--item and --no-item are mutually exclusive.');
-  assertItemKey(options.item);
+/**
+ * Whether the fire asks its acceptance to give the item priority. The acceptance that records
+ * the delivery writes it, so the item must be known and its checkout's project registered
+ * first, as preparation would register it. A recorded delivery replays and gives nothing.
+ */
+async function firePriority(
+  host: WorkflowHost,
+  options: TriggerOptions,
+  recorded: boolean,
+  itemKey: string | undefined,
+  cwd: string
+): Promise<boolean> {
+  if (options.priority !== true || recorded) return false;
+  if (itemKey === undefined)
+    throw new Error(
+      '--priority needs an item: pass --item <key>. Nothing was recorded or started.'
+    );
+  await findOrRegisterCodebase(host, cwd);
+  return true;
 }
 
 /**
  * The item a fire's start is on: `--item` first, none with `--no-item`, then the
- * binding's `item` mapping read from `--inputs`, then the calling run's item, read through
- * `inherited` only when nothing before it decides. A binding that maps its item never
+ * binding's `item` mapping read from the event inputs (`--inputs` and `--input`), then
+ * the calling run's item, read through `inherited` only when nothing before it decides. A binding that maps its item never
  * inherits one, and a fire whose inputs cannot name the item is refused before anything
  * is recorded. A recorded delivery keeps its first acceptance's item, so only `--item` and
  * `--no-item` are read for it.
@@ -296,7 +273,7 @@ export async function fireItemKey(fire: {
   );
   if (!mapped.ok)
     throw new Error(
-      `Binding '${config.binding.bindingId}' names its item from the fire's --inputs, but its ${mapped.reason}. Nothing was recorded or started.`
+      `Binding '${config.binding.bindingId}' names its item from the fire's --inputs or --input, but its ${mapped.reason}. Nothing was recorded or started.`
     );
   return mapped.key;
 }
@@ -305,35 +282,28 @@ async function triggerFire(
   host: WorkflowHost,
   options: TriggerOptions,
   dispatch: TriggerDispatch,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  wait: PreparationWait
 ): Promise<void> {
-  if (!options.config) throw new Error('Usage: archon trigger fire --config <timer-binding.json>');
+  const bindingFile = fireBindingFile(options);
+  if (bindingFile === undefined)
+    throw new Error(
+      'Usage: archon trigger fire --binding <timer-binding.json> [--config <run-config.yaml>] [--model <tier|@alias>=<model>]'
+    );
   if (options.deliveryId !== undefined && options.deliveryId.length === 0)
     throw new Error('--delivery-id must not be empty.');
-  let eventInputs: z.infer<typeof resourceStartBindingIntentSchema>['eventInputs'];
-  if (options.inputs !== undefined) {
-    try {
-      eventInputs = z
-        .record(z.string().min(1), jsonValueSchema)
-        .parse(JSON.parse(await readFile(options.inputs, 'utf8')) as unknown);
-    } catch (error) {
-      throw new Error(
-        '--inputs must name a readable file containing a JSON object with non-empty input names.',
-        { cause: error }
-      );
-    }
-  }
+  const eventInputs = await readEventInputs(options);
   assertItemOptions(options);
-  const config = await loadFireConfig(options.config);
+  const config = await loadFireConfig(bindingFile);
   // A fire has no ended or asking run to take the checkout from; starting the stage anyway would
   // cut it from the base branch, which is the one place this binding must never run.
   if (config.on?.runEnded?.checkout !== undefined)
     throw new Error(
-      `${options.config} takes its checkout from the run that ended (on.runEnded.checkout), so a fire has none to give it. To start '${config.binding.launch.workflowName}' on a run's checkout by hand, run archon workflow run ${config.binding.launch.workflowName} --adopt <run-id> --item <key>, naming the run that holds the branch: after a read-only check, the run in the check's metadata.checkout_handoff.runId (archon workflow get <check-run-id> --json), not the check.`
+      `${bindingFile} takes its checkout from the run that ended (on.runEnded.checkout), so a fire has none to give it. To start '${config.binding.launch.workflowName}' on a run's checkout by hand, run archon workflow run ${config.binding.launch.workflowName} --adopt <run-id> --item <key>, naming the run that holds the branch: after a read-only check, the run in the check's metadata.checkout_handoff.runId (archon workflow get <check-run-id> --json), not the check.`
     );
   if (config.on?.asksSettled?.checkout !== undefined)
     throw new Error(
-      `${options.config} takes its checkout from the run that left the asks (on.asksSettled.checkout), so a fire has none to give it. To start '${config.binding.launch.workflowName}' on that checkout by hand, run archon workflow run ${config.binding.launch.workflowName} --adopt <holder-run-id> --item <key>, naming the run that holds the checkout: metadata.asks_checkout.handoff.runId in archon workflow get <asking-run-id> --json, which after a read-only asking stage is the run it was given, not the asking run. When asks_checkout records a refusal, or none, no checkout is left: run the asking workflow again on the item. Pass an --input <name>=<value> for each input the file maps (${mappedNames(config.on.asksSettled.inputs)}): --adopt carries the checkout, not the answers. Read the answers from archon workflow runs --item <key> --json (its answers of kind 'ask': the asking run's for an input read from { answers: true }, all of them for { item: answers }) and the asking run's inputs from archon workflow get <asking-run-id> --json.`
+      `${bindingFile} takes its checkout from the run that left the asks (on.asksSettled.checkout), so a fire has none to give it. To start '${config.binding.launch.workflowName}' on that checkout by hand, run archon workflow run ${config.binding.launch.workflowName} --adopt <holder-run-id> --item <key>, naming the run that holds the checkout: metadata.asks_checkout.handoff.runId in archon workflow get <asking-run-id> --json, which after a read-only asking stage is the run it was given, not the asking run. When asks_checkout records a refusal, or none, no checkout is left: run the asking workflow again on the item. Pass an --input <name>=<value> for each input the file maps (${mappedNames(config.on.asksSettled.inputs)}): --adopt carries the checkout, not the answers. Read the answers from archon workflow runs --item <key> --json (its answers of kind 'ask': the asking run's for an input read from { answers: true }, all of them for { item: answers }) and the asking run's inputs from archon workflow get <asking-run-id> --json.`
     );
   const sourceActor = await requestingSourceActor(host, env);
   // A redelivery keeps the binding snapshot of its first acceptance, so today's users
@@ -345,6 +315,7 @@ async function triggerFire(
     options.deliveryId !== undefined &&
     (await host.deps.store.hasStartReceiptForDelivery(config.sourceInstanceId, options.deliveryId));
   if (!recorded) await assertKnownRunAsUser(host, config);
+  const startOverrides = await fireStartOverrides(options, recorded);
   const itemKey = await fireItemKey({
     config,
     explicit: options.item,
@@ -353,10 +324,12 @@ async function triggerFire(
     recorded,
     inherited: () => inheritedItemKey(host, sourceActor, config.binding.launch.cwd),
   });
+  const priority = await firePriority(host, options, recorded, itemKey, config.binding.launch.cwd);
   const binding = {
     ...config.binding,
     ...(eventInputs !== undefined ? { eventInputs } : {}),
-    bindingRevision: createHash('sha256').update(JSON.stringify(config.binding)).digest('hex'),
+    ...(startOverrides === undefined ? {} : { startOverrides }),
+    bindingRevision: triggerRevision(config),
   };
   const receipt = await host.deps.store
     .acceptStartReceipt({
@@ -371,6 +344,7 @@ async function triggerFire(
         occurredAt: null,
         sourceActor,
         ...(itemKey === undefined ? {} : { itemKey }),
+        ...(priority ? { priority: true as const } : {}),
       },
       outcome: 'matched',
       bindings: [binding],
@@ -384,7 +358,55 @@ async function triggerFire(
       throw error;
     });
   await drainReceipt(host, receipt.receiptId, dispatch);
+  await awaitOthersPreparation(host, receipt, wait);
   await writeFiredReceipt(host, receipt.receiptId);
+}
+
+/**
+ * How long `fire` waits for another process preparing its binding. Bounded because a
+ * stopped owner looks the same as a slow one; past it the fire changes nothing and names
+ * the owner.
+ */
+const PREPARATION_WAIT: PreparationWait = { intervalMs: 250, timeoutMs: 60_000 };
+
+type PreparationWait = { intervalMs: number; timeoutMs: number };
+
+/**
+ * Another process's drain can claim the binding this fire just accepted, so the fire's own
+ * drain leaves it alone. Wait for that preparation to end, so the fire reports its outcome
+ * and fails as it would had it prepared the binding itself. A replay reports what is stored.
+ */
+async function awaitOthersPreparation(
+  host: WorkflowHost,
+  receipt: { receiptId: string; replay: boolean },
+  wait: PreparationWait
+): Promise<void> {
+  const { receiptId } = receipt;
+  const deadline = Date.now() + wait.timeoutMs;
+  for (;;) {
+    const retained = await host.deps.store.getStartReceipt(receiptId);
+    const bindings = retained?.bindings ?? [];
+    const preparing = bindings.filter(binding => binding.status === 'preparing');
+    if (preparing.length === 0) {
+      // This fire's own preparation failure already failed its drain.
+      const failed = receipt.replay
+        ? undefined
+        : bindings.find(binding => isPreparationStageFailure(binding.error));
+      if (failed)
+        throw new Error(
+          `Receipt ${receiptId} is retained, but another process's preparation of binding ${failed.bindingId} failed at ${failed.error}. Inspect that receipt before recovery.`
+        );
+      return;
+    }
+    if (Date.now() >= deadline) {
+      for (const binding of preparing)
+        process.stderr.write(
+          `Another process (preparation owner ${binding.ownerId}) is still preparing binding ${binding.bindingId} of receipt ${receiptId}. If that process has stopped, run archon trigger recover-preparation ${receiptId} ${binding.bindingId} --owner ${binding.ownerId} --yes, then drain the host.\n`
+        );
+      return;
+    }
+    await Bun.sleep(wait.intervalMs);
+  }
 }
 
 /** The fired receipt, with the install hold when it keeps one of the receipt's starts. */
@@ -615,129 +637,44 @@ async function recoverTriggerPreparation(
 
 async function withdrawTrigger(host: WorkflowHost, args: string[]): Promise<void> {
   if (!args[0]) throw new Error('Usage: archon trigger withdraw <queued-request-id>');
-  const launch = await host.deps.store.withdrawQueuedResourceStart(args[0]);
-  if (!launch) throw new Error('Only untouched queued requests can be withdrawn.');
-  const source = readWorkflowSourceState(launch.run.metadata);
-  if (source.kind === 'recorded') await rm(source.record.root, { recursive: true, force: true });
-  if (source.kind === 'unreadable')
-    throw new Error(
-      'Request withdrawn, but its source record is unreadable; inspect storage before cleanup.'
-    );
+  const withdrawn = await host.deps.store.withdrawQueuedResourceStart(args[0]);
+  if (!withdrawn) throw new Error('Only untouched queued requests can be withdrawn.');
+  const { launch } = withdrawn;
+  // An unreadable launch names no source to remove; the request no longer holds the queue.
+  if (launch === null) {
+    await writeJsonLine({ requestId: args[0], withdrawn: true, launch: 'unreadable' });
+    return;
+  }
+  try {
+    await releaseQueuedLaunchSource(launch);
+  } catch (error) {
+    throw new Error(`Request withdrawn, but ${(error as Error).message}`, { cause: error });
+  }
   await writeJsonLine({ requestId: args[0], withdrawn: true });
 }
 
 async function scheduleTrigger(
   host: WorkflowHost,
   args: string[],
-  options: TriggerOptions
+  options: TriggerOptions,
+  schedules: NativeScheduleOptions
 ): Promise<void> {
   const operation = args[0];
-  if (
-    !options.config ||
-    (operation !== 'install' && operation !== 'remove' && operation !== 'status')
-  )
+  // An installed timer's job is written with `--config`, so schedule keeps that spelling; a
+  // fire's own `--config` is a run config layer, which is where the two commands differ.
+  const bindingFile = options.binding ?? options.config;
+  if (!bindingFile || (operation !== 'install' && operation !== 'remove' && operation !== 'status'))
     throw new Error(
       'Usage: archon trigger schedule <install|remove|status> --config <timer-binding.json>'
     );
-  const config = await loadFireConfig(options.config);
-  const bindingId = config.binding.bindingId;
-  const target = {
-    id: createHash('sha256')
-      .update(JSON.stringify([getArchonHome(), config.sourceInstanceId, bindingId]))
-      .digest('hex'),
-    archonHome: getArchonHome(),
-  };
-  // Remove and status need no schedule, so a timer installed before the file lost its
-  // `schedule` can still be inspected and removed.
-  if (operation === 'status') {
-    const installed = await inspectNativeSchedule(target);
-    await writeJsonLine({
-      bindingId,
-      schedule: operation,
-      ...(installed ? { installed: true, ...installed } : { installed: false }),
-    });
-    return;
-  }
-  if (operation === 'remove') await removeNativeSchedule(target);
-  else {
-    if (!isTimerConfig(config))
-      throw new Error(
-        `Binding '${bindingId}' is fire-only: its configuration has no schedule, so there is no timer to install. Start it with: archon trigger fire --config ${options.config}`
-      );
-    await assertKnownRunAsUser(host, config);
-    await installTimer(config, target.id, resolve(options.config));
-  }
-  await writeJsonLine({ bindingId, schedule: operation });
-}
-
-/** Only a timer configuration can be installed; the type refuses a fire-only one. */
-async function installTimer(
-  config: TimerTriggerConfig,
-  scheduleId: string,
-  configPath: string
-): Promise<void> {
-  const [executable, ...prefix] = cliProgramArguments();
-  await installNativeSchedule({
-    id: scheduleId,
-    programArguments: [executable, ...prefix, 'trigger', 'fire', '--config', configPath],
-    workingDirectory: config.binding.launch.cwd,
-    archonHome: getArchonHome(),
-    path: process.env.PATH ?? '',
-    schedule: config.schedule,
-    output: 'log',
-    removeCommand: `archon trigger schedule remove --config ${configPath}`,
+  const config = await loadFireConfig(bindingFile);
+  await scheduleTimer({
+    operation,
+    config,
+    configPath: resolve(bindingFile),
+    schedules,
+    assertKnownRunAsUser: () => assertKnownRunAsUser(host, config),
   });
-}
-
-/**
- * List every trigger binding this install can start, reading only, and check that its
- * started workflow accepts its inputs as a start would. Bindings with `on`: for run-ended,
- * the ended workflow declares the outcome and every input the binding reads from it; for
- * asks-settled, the asking workflow declares `returns.asks` and every input the
- * binding reads. A run whose end or asks could fire such a binding is refused before it
- * starts, by the same check. It also reports what no run is refused for: a missing
- * `launch.cwd`, a run-ended binding that starts the workflow that ended, and two files that
- * start the same stage. Every other binding, including installed timers' config files
- * wherever they live, is listed under `bindings` (see `checkFireBindings`).
- */
-async function checkTriggers(host: WorkflowHost, schedules: NativeScheduleOptions): Promise<void> {
-  const bindings = await readOnBindings(getTriggersPath());
-  // The file store has no items, so a binding with `on` can never start anything there.
-  if (host.deps.credentialStore === 'files' && bindings.length > 0)
-    throw new FileStoreUnsupportedError(
-      `Run-ended and asks-settled triggers (${bindings.map(entry => entry.file).join(', ')})`
-    );
-  const deps = {
-    ...host.deps,
-    // A check changes nothing: a missing global config.yaml stays missing.
-    loadConfig: (cwd: string) => loadConfig(cwd, { readOnly: true }),
-    projectKeyOf: (cwd: string) => registeredProjectKeyForPath(cwd, host.records.codebases),
-  };
-  const runEnded = bindings.filter(entry => 'runEnded' in entry);
-  const asksSettled = bindings.filter(entry => 'asksSettled' in entry);
-  const runEndedProblems = await runEndedTriggerCheck(runEnded, deps);
-  const asksSettledProblems = await asksSettledTriggerCheck(asksSettled, deps);
-  const listed = (entry: OnBinding, problems: string[] | undefined) => ({
-    file: entry.file,
-    sourceInstanceId: entry.sourceInstanceId,
-    bindingId: entry.binding.bindingId,
-    hostId: entry.binding.hostId,
-    ...('runEnded' in entry ? { runEnded: entry.runEnded } : { asksSettled: entry.asksSettled }),
-    workflowName: entry.binding.launch.workflowName,
-    cwd: entry.binding.launch.cwd,
-    problems: problems ?? [],
-  });
-  const checked = {
-    runEnded: runEnded.map((entry, index) => listed(entry, runEndedProblems[index])),
-    asksSettled: asksSettled.map((entry, index) => listed(entry, asksSettledProblems[index])),
-    bindings: await checkFireBindings(deps, schedules),
-  };
-  await writeJsonLine({ directory: getTriggersPath(), ...checked });
-  const broken = [...checked.runEnded, ...checked.asksSettled, ...checked.bindings].filter(
-    entry => entry.problems.length > 0
-  ).length;
-  if (broken > 0)
-    throw new Error(`${String(broken)} trigger binding(s) have problems; see "problems" above.`);
 }
 
 async function addTrigger(args: string[]): Promise<void> {
@@ -751,8 +688,10 @@ export interface TriggerDependencies {
   dispatch?: TriggerDispatch;
   /** The environment `fire` reads the calling node's identity from; by default `process.env`. */
   env?: NodeJS.ProcessEnv;
-  /** Where `check` reads installed timers from; by default this host's scheduler directories. */
+  /** The scheduler `check` and `schedule` use; by default this host's. */
   schedules?: NativeScheduleOptions;
+  /** How long `fire` waits for another process preparing its binding; by default a minute. */
+  preparationWait?: PreparationWait;
 }
 
 export async function triggerCommand(
@@ -779,7 +718,13 @@ export async function triggerCommand(
     case 'check':
       return checkTriggers(host, dependencies.schedules ?? {});
     case 'fire':
-      return triggerFire(host, options, dispatch, dependencies.env ?? process.env);
+      return triggerFire(
+        host,
+        options,
+        dispatch,
+        dependencies.env ?? process.env,
+        dependencies.preparationWait ?? PREPARATION_WAIT
+      );
     case 'drain':
       return triggerDrain(host, options, dispatch);
     case 'execute':
@@ -791,7 +736,7 @@ export async function triggerCommand(
     case 'withdraw':
       return withdrawTrigger(host, args);
     case 'schedule':
-      return scheduleTrigger(host, args, options);
+      return scheduleTrigger(host, args, options, dependencies.schedules ?? {});
     default:
       throw new Error(
         'Usage: archon trigger <fire|drain|execute|list|add|check|inspect|withdraw|recover-preparation|schedule|whoami>'

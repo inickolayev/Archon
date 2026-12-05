@@ -3,19 +3,31 @@ import { basename, join } from 'path';
 import * as archonPaths from '@archon/paths';
 import type { WorkflowLoadError } from '../schemas';
 import {
-  BUNDLED_SCRIPT_PACKS,
   BUNDLED_WORKFLOWS,
   BUNDLED_WORKFLOW_OWNERS,
   BUNDLED_WORKFLOW_PATHS,
   isBinaryBuild,
   type BundledWorkflowOwner,
 } from '../defaults/bundled-defaults';
-import { collectInstalledBundleSources, readBundleContent } from '../defaults/bundle-inventory';
+import {
+  collectInstalledBundleSources,
+  readBundleContent,
+  type BundleSourceFile,
+} from '../defaults/bundle-inventory';
 import { parseWorkflow, type ParseResult } from '../loader';
+import {
+  embeddedPackSchemas,
+  loadPackSchemas,
+  warnUnusableSchemas,
+  type PackSchemaCatalog,
+} from '../pack-schemas';
+import { embeddedPackFiles } from '../pack-file-source';
+import { directoryPackFiles } from '../pack-files';
 import { PACK_DECLARATION_PATH, qualifyWorkflowResources } from '../packaged-workflow';
 import { PackSettingsError, parsePackDeclaration, type PackDeclaration } from '../pack-settings';
 import type { DiscoveryContext } from './context';
 import {
+  addPackToScope,
   loadPackagedWorkflowsFromDir,
   loadScopeDirectory,
   loadWorkflowsFromDir,
@@ -26,6 +38,14 @@ import {
   type WorkflowParseContext,
 } from './load-dir';
 import { isYamlFile } from './pack-layout';
+import {
+  AmbiguousSourcePackError,
+  sourcePackFolder,
+  type SourcePackFolder,
+} from '../workflow-source/source-pack';
+import { listInstalledPacks } from '../workflow-source/installed-packs';
+import type { PublishedPackIdentity } from '../schemas/pack-settings';
+import { PLUGIN_MANIFEST_FILE } from '@archon/plugin-manifest';
 import { getLog } from './log';
 
 /** Workflows by filename; a higher scope's file replaces a lower scope's of the same name. */
@@ -98,15 +118,20 @@ export async function loadBundledScope(
  * `declaration` (the pack's `.pack/pack.yaml` text, undefined when it ships none) declares.
  * An invalid declaration fails every workflow of the pack, as it does for a pack folder.
  */
-function parseBundledWorkflow(
-  context: WorkflowParseContext,
+export function parseBundledWorkflow(
+  context: {
+    providers: WorkflowParseContext['providers'];
+    configuredEnvNames?: ReadonlySet<string>;
+  },
   content: string,
   filename: string,
   owner: BundledWorkflowOwner | undefined,
-  declaration: string | undefined
+  /** The pack's declaration text and schemas, when read from its folder; else the embedded pack's. */
+  resources?: BundledPackResources
 ): ParseResult {
   const { providers, configuredEnvNames } = context;
   if (owner === undefined) return parseWorkflow(content, filename, providers, configuredEnvNames);
+  const { declaration, schemas } = resources ?? embeddedPackResources(owner.pack);
   let declared: PackDeclaration;
   try {
     declared =
@@ -120,11 +145,12 @@ function parseBundledWorkflow(
       error: { filename, error: error.message, errorType: 'validation_error' },
     };
   }
-  return parseWorkflow(content, filename, providers, configuredEnvNames, {
-    key: owner.pack,
-    source: 'bundled',
-    ...declared,
+  const { warnings = [], ...settings } = declared;
+  const parsed = parseWorkflow(content, filename, providers, configuredEnvNames, {
+    pack: { key: owner.pack, source: 'bundled', ...settings },
+    schemas,
   });
+  return parsed.workflow ? { ...parsed, warnings: [...parsed.warnings, ...warnings] } : parsed;
 }
 
 /**
@@ -137,16 +163,19 @@ function loadEmbeddedWorkflows(context: WorkflowParseContext): DirLoadResult {
   const workflows = new Map<string, ParsedWorkflowFile>();
   const errors: WorkflowLoadError[] = [];
 
+  const packs = new Map<string, BundledPackResources>();
   for (const [name, content] of Object.entries(BUNDLED_WORKFLOWS)) {
     const path = BUNDLED_WORKFLOW_PATHS[name];
     if (path === undefined) throw new Error(`Bundled workflow "${name}" has no source path.`);
     const filename = basename(path);
     const owner = BUNDLED_WORKFLOW_OWNERS[name];
-    const declaration =
-      owner === undefined
-        ? undefined
-        : BUNDLED_SCRIPT_PACKS[owner.pack]?.files[PACK_DECLARATION_PATH];
-    const result = parseBundledWorkflow(context, content, filename, owner, declaration);
+    let pack = owner === undefined ? undefined : packs.get(owner.pack);
+    if (pack === undefined && owner !== undefined) {
+      pack = embeddedPackResources(owner.pack);
+      warnUnusableSchemas(owner.pack, pack.schemas);
+      packs.set(owner.pack, pack);
+    }
+    const result = parseBundledWorkflow(context, content, filename, owner, pack);
     if (!result.workflow) {
       // Bundled workflows should ALWAYS be valid - this indicates a build-time error
       getLog().error({ filename }, 'bundled_workflow_parse_failed');
@@ -159,7 +188,6 @@ function loadEmbeddedWorkflows(context: WorkflowParseContext): DirLoadResult {
     workflows.set(filename, { workflow: result.workflow, parseWarnings: result.warnings });
     getLog().debug({ workflowName: result.workflow.name }, 'bundled_workflow_loaded');
   }
-
   return { workflows, errors };
 }
 
@@ -170,21 +198,21 @@ async function loadLiveBundle(
 ): Promise<DirLoadResult> {
   const result: DirLoadResult = { workflows: new Map(), errors: [] };
   const sources = (await collectInstalledBundleSources(appWorkflowsPath)) ?? [];
-  const declarations = new Map<string, string>();
-  for (const file of sources) {
-    if (file.kind === 'pack-file' && file.packPath === PACK_DECLARATION_PATH) {
-      declarations.set(file.pack, await readBundleContent(file));
-    }
-  }
+  const packs = new Map<string, BundledPackResources>();
   for (const file of sources) {
     if (file.kind !== 'workflow') continue;
     const filename = basename(file.sourcePath);
+    let pack = packs.get(file.owner.pack);
+    if (pack === undefined) {
+      pack = await livePackResources(appWorkflowsPath, sources, file.owner.pack);
+      packs.set(file.owner.pack, pack);
+    }
     const parsed = parseBundledWorkflow(
       context,
       await readBundleContent(file),
       filename,
       file.owner,
-      declarations.get(file.owner.pack)
+      pack
     );
     if (!parsed.workflow) {
       result.errors.push(parsed.error);
@@ -194,6 +222,34 @@ async function loadLiveBundle(
     result.workflows.set(filename, { workflow: parsed.workflow, parseWarnings: parsed.warnings });
   }
   return result;
+}
+
+/** A bundled pack's settings declaration text, and its schemas read through the pack lookup. */
+interface BundledPackResources {
+  readonly declaration: string | undefined;
+  readonly schemas: PackSchemaCatalog;
+}
+
+function embeddedPackResources(pack: string): BundledPackResources {
+  const files = embeddedPackFiles(pack);
+  return { declaration: files.files[PACK_DECLARATION_PATH], schemas: embeddedPackSchemas(files) };
+}
+
+async function livePackResources(
+  root: string,
+  sources: readonly BundleSourceFile[],
+  pack: string
+): Promise<BundledPackResources> {
+  const declarationFile = sources.find(
+    file =>
+      file.kind === 'pack-file' && file.pack === pack && file.packPath === PACK_DECLARATION_PATH
+  );
+  const schemas = await loadPackSchemas(directoryPackFiles(join(root, pack)));
+  warnUnusableSchemas(pack, schemas);
+  return {
+    declaration: declarationFile ? await readBundleContent(declarationFile) : undefined,
+    schemas,
+  };
 }
 
 /** A capture's inventory belongs to that run, including packs no longer shipped. */
@@ -247,27 +303,23 @@ export async function loadGlobalScope(context: DiscoveryContext, files: ScopeFil
 /**
  * The repo's workflow folder, which overrides bundled and home scope by exact filename.
  * A missing folder is no project workflows; any other access failure rejects discovery.
+ *
+ * A source that is itself a pack folder (`sourcePackFolder`) adds that pack to the project
+ * scope under its manifest name. A capture freezes such a folder whole as its project
+ * root, so live and captured roots read it the same way.
  */
 export async function loadProjectScope(
   context: DiscoveryContext,
   cwd: string,
   files: ScopeFiles
 ): Promise<void> {
+  const projectRoot = context.roots.project ?? cwd;
   const [workflowFolder] = archonPaths.getWorkflowFolderSearchPaths();
-  const workflowPath = join(context.roots.project ?? cwd, workflowFolder);
+  const workflowPath = join(projectRoot, workflowFolder);
   getLog().debug({ workflowPath }, 'searching_repo_workflows');
 
-  try {
-    await access(workflowPath);
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code !== 'ENOENT') {
-      throw error;
-    }
-    getLog().debug({ workflowPath }, 'workflow_folder_not_found');
-    return;
-  }
-  const repoResult = await loadScopeDirectory(context, workflowPath, workflowPath, 'project');
+  const repoResult = await loadRepoWorkflows(context, workflowPath);
+  await addSourcePack(context, projectRoot, repoResult);
 
   // Repo workflows override bundled AND home scope by exact filename match. A file read
   // from here is `project`, even when its name matches a bundled one: `--workflow-source`
@@ -286,6 +338,83 @@ export async function loadProjectScope(
   // Surface repo workflow errors to users (these are actionable)
   context.allErrors.push(...repoResult.errors);
   await warnDeprecatedRepoDefaults(join(workflowPath, 'defaults'));
+}
+
+async function loadRepoWorkflows(
+  context: DiscoveryContext,
+  workflowPath: string
+): Promise<DirLoadResult> {
+  try {
+    await access(workflowPath);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code !== 'ENOENT') {
+      throw error;
+    }
+    getLog().debug({ workflowPath }, 'workflow_folder_not_found');
+    return { workflows: new Map(), errors: [] };
+  }
+  return loadScopeDirectory(context, workflowPath, workflowPath, 'project');
+}
+
+/**
+ * Merge the pack the source folder is into the project scope's files. A pack folder that
+ * cannot be read, or that also holds a nested copy of itself, is a load error, and no
+ * workflow of that pack loads from either copy.
+ */
+async function addSourcePack(
+  context: DiscoveryContext,
+  projectRoot: string,
+  into: DirLoadResult
+): Promise<void> {
+  let pack: SourcePackFolder | null;
+  try {
+    pack = await sourcePackFolder(projectRoot);
+  } catch (error) {
+    into.errors.push({
+      filename: join(projectRoot, PLUGIN_MANIFEST_FILE),
+      error: (error as Error).message,
+      errorType: 'read_error',
+      cause: error,
+    });
+    if (error instanceof AmbiguousSourcePackError) {
+      for (const [filename, parsed] of into.workflows) {
+        if (parsed.workflow.pack?.key === error.packName) into.workflows.delete(filename);
+      }
+    }
+    return;
+  }
+  if (pack === null) return;
+  getLog().debug({ pack: pack.name, packDir: pack.dir }, 'source_pack_folder_found');
+  const packaged: DirLoadResult = { workflows: new Map(), errors: [] };
+  await addPackToScope(context, packaged, new Set(), {
+    name: pack.name,
+    path: pack.dir,
+    source: 'project',
+    ...(pack.owner !== undefined
+      ? { published: await publishedIdentity(context, pack.owner, pack.name) }
+      : {}),
+  });
+  mergeScopeResults(into, packaged);
+}
+
+/**
+ * The `<owner>/<name>` a source pack folder declares, with the owner spelled as an installed
+ * copy's receipt spells it. GitHub owners are case-insensitive, so `Acme/kit` installed and
+ * `acme` declared are one pack, and the installed pack's settings file carries the receipt's
+ * spelling. The installer allows one pack per owner and name, ignoring case, so at most one
+ * matches. Listing errors are discovery's to report with the installed scope.
+ */
+async function publishedIdentity(
+  context: DiscoveryContext,
+  owner: string,
+  name: string
+): Promise<PublishedPackIdentity> {
+  const { packs } = await listInstalledPacks(context.roots.installed);
+  const installed = packs.find(
+    pack => pack.name === name && pack.owner.toLowerCase() === owner.toLowerCase()
+  );
+  return { owner: installed?.owner ?? owner, name };
 }
 
 /** Warn about deprecated non-prefixed defaults in the repo's defaults folder. */

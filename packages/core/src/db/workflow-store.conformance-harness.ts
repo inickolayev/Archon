@@ -83,7 +83,12 @@ export async function makeSqlConformanceHarness(
       );
     },
     backdate: async (id, dates): Promise<void> => {
-      for (const field of ['started_at', 'active_phase_started_at', 'last_activity_at'] as const) {
+      for (const field of [
+        'started_at',
+        'active_phase_started_at',
+        'last_activity_at',
+        'completed_at',
+      ] as const) {
         const date = dates[field];
         if (date === undefined) continue;
         const value =
@@ -568,6 +573,44 @@ export function describeSqlStatusReadConformance(
     }
   });
 
+  test('a queued request whose launch does not read is named, blocks those behind it, and can be withdrawn', async () => {
+    const harness = await makeHarness();
+    try {
+      const { db, store } = harness;
+      const inserted = await db.query<{ id: string }>(
+        "INSERT INTO remote_agent_items (project_key, key) VALUES ('acme/web', 'k2') RETURNING id"
+      );
+      const k2 = inserted.rows[0]?.id ?? '';
+      const { start } = resourceStartFixtures(CONFORMANCE_CODEBASE_ID, CONFORMANCE_CONVERSATION_ID);
+      const [holder, head, behind] = [start(), start(), start()];
+      expect(await store.admitResourceStart(holder)).toMatchObject({ status: 'admitted' });
+      expect(await store.admitResourceStart(head)).toMatchObject({ status: 'queued' });
+      expect(await store.admitResourceStart(behind)).toMatchObject({ status: 'queued' });
+      await db.query('UPDATE remote_agent_resource_start_requests SET item_id = $1 WHERE id = $2', [
+        k2,
+        behind.launch.run.id,
+      ]);
+      await db.query("UPDATE remote_agent_resource_start_requests SET launch = '{' WHERE id = $1", [
+        head.launch.run.id,
+      ]);
+
+      expect(await store.listUnreadableQueuedStarts()).toEqual([
+        expect.objectContaining({ requestId: head.launch.run.id, resource: 'resource', behind: 1 }),
+      ]);
+      expect(await store.listQueuedItemStarts(k2)).toEqual([
+        expect.objectContaining({ requestId: behind.launch.run.id, blockedBy: head.launch.run.id }),
+      ]);
+      // Withdrawn although its launch does not read, so it holds the queue no longer.
+      expect(await store.withdrawQueuedResourceStart(head.launch.run.id)).toEqual({ launch: null });
+      expect(await store.listUnreadableQueuedStarts()).toEqual([]);
+      expect(await store.listQueuedItemStarts(k2)).toEqual([
+        expect.objectContaining({ requestId: behind.launch.run.id, blockedBy: null }),
+      ]);
+    } finally {
+      await harness.close();
+    }
+  });
+
   test("an item's queued starts count only the same resource and host starts queued ahead of them", async () => {
     const harness = await makeHarness();
     try {
@@ -587,6 +630,7 @@ export function describeSqlStatusReadConformance(
       const otherHolder = { ...start(), resource: 'other' };
       const otherResource = { ...start(), resource: 'other' };
       const waiting = start();
+      waiting.launch.run.metadata = { observes_item: true };
       expect(await store.admitResourceStart(holder)).toMatchObject({ status: 'admitted' });
       expect(await store.admitResourceStart(before)).toMatchObject({ status: 'queued' });
       expect(await store.admitResourceStart(elsewhere)).toMatchObject({ status: 'queued' });
@@ -602,21 +646,21 @@ export function describeSqlStatusReadConformance(
           'UPDATE remote_agent_resource_start_requests SET item_id = $1 WHERE id = $2',
           [item, intent.launch.run.id]
         );
-
       // `before` is ahead on the same resource and host. `elsewhere` (another host) and
       // `otherResource` (another resource) queued earlier and are not counted.
       expect(await store.listQueuedItemStarts(k1)).toEqual([
         {
           requestId: waiting.launch.run.id,
           workflow: 'conformance',
+          role: 'observer',
           resource: 'resource',
           hostId: 'host',
           queuedAt: expect.stringMatching(/Z$/),
           ahead: 1,
+          blockedBy: null,
         },
       ]);
       expect(await store.listQueuedItemStarts(idle)).toEqual([]);
-
       // Once admitted, a start has a run and leaves the list.
       await store.claimPendingWorkflowRun(holder.launch.run.id);
       await store.completeWorkflowRun(holder.launch.run.id, { duration_ms: 1 });

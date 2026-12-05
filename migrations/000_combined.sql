@@ -624,6 +624,7 @@ CREATE TABLE IF NOT EXISTS remote_agent_start_receipt_bindings (
   checkout_from TEXT,
   preparation_status VARCHAR(20) NOT NULL CHECK (preparation_status IN ('pending', 'preparing', 'failed', 'rejected', 'unmatched', 'complete')),
   preparation_owner TEXT,
+  preparation_process TEXT,
   preparation_error TEXT,
   forge_refusal TEXT,
   created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -765,6 +766,27 @@ ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS item_ke
 -- preparation_error, which keeps only the failed boundary.
 ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS forge_refusal TEXT;
 
+-- The process preparing a binding (host, pid and instance, JSON), written when it claims the
+-- preparation. Only with it can a reader prove a preparer that died is gone; null (an older
+-- binary's claim) leaves the preparer unknown.
+ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS preparation_process TEXT;
+
+-- Why a binding start was refused (JSON: a reason code, and a start limit's standing), written
+-- by the write that refuses it, so a read names the reason without parsing preparation_error.
+ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS refusal TEXT;
+
+-- A binding's start limit (JSON) and the name of the limit it grants (#6109), beside the
+-- intent for the same reason as event_input_names. On each start request, the limit it
+-- counted under and the limit it granted, each JSON with the window it was counted in:
+-- the count is derived from these rows, so no counter has to agree with them.
+ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS start_limit TEXT;
+ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS grants_limit TEXT;
+-- A fire's own choices for its starts (`trigger fire --config`, `--model`), kept beside
+-- `intent` because an older binary parses that column strictly.
+ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN IF NOT EXISTS start_overrides TEXT;
+ALTER TABLE remote_agent_resource_start_requests ADD COLUMN IF NOT EXISTS start_limit TEXT;
+ALTER TABLE remote_agent_resource_start_requests ADD COLUMN IF NOT EXISTS grants_limit TEXT;
+
 -- The durable thing runs are about: a key within a project, and when it was first named.
 -- No status, stage or config; where an item stands is derived from its runs. project_key
 -- is the engine's project identity, the one remote_agent_state_revisions scopes by.
@@ -775,6 +797,9 @@ CREATE TABLE IF NOT EXISTS remote_agent_items (
   created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
   UNIQUE(project_key, key)
 );
+-- What an item is called, for a reader: set by whoever knows it and replaced when set
+-- again. NULL until something names it; the engine never derives it from the key.
+ALTER TABLE remote_agent_items ADD COLUMN IF NOT EXISTS title TEXT;
 -- A receipt records the key a start named, before any item exists. Preparation resolves
 -- the project, writes the item and points the start request at it; the run takes the
 -- request's item at admission.
@@ -783,12 +808,23 @@ ALTER TABLE remote_agent_resource_start_requests
   ADD COLUMN IF NOT EXISTS item_id UUID REFERENCES remote_agent_items(id);
 ALTER TABLE remote_agent_workflow_runs
   ADD COLUMN IF NOT EXISTS item_id UUID REFERENCES remote_agent_items(id);
+-- The newest top-level run deleted from the item, by its start and its id (the tie-break the
+-- item's run order uses): a deleted run moved the item on, so a stop from before it stays
+-- closed though the run is gone.
+ALTER TABLE remote_agent_items ADD COLUMN IF NOT EXISTS moved_on_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE remote_agent_items ADD COLUMN IF NOT EXISTS moved_on_tie UUID;
 
 -- The outcome a run completed with (#5660), from its workflow's returns.outcome: an enum
 -- value as it is, a boolean as 'succeeded' or 'failed'. Written only by the write that
 -- completes the run, so it is never set on a run that has not ended. The older outcome
 -- column keeps its constraint and meaning; it cannot hold an enum value.
 ALTER TABLE remote_agent_workflow_runs ADD COLUMN IF NOT EXISTS completed_outcome TEXT;
+
+-- When run-file retention removed an ended run's frozen workflow source, artifacts and
+-- log (#6527). Written once, when the retention pass claims the run; NULL means the files
+-- were never retired. The row and its events stay. Declared as TEXT on SQLite.
+ALTER TABLE remote_agent_workflow_runs
+  ADD COLUMN IF NOT EXISTS files_retired_at TIMESTAMP WITH TIME ZONE;
 
 -- Rulings on an item: decisions an operator recorded about it, with no question asked.
 -- Append-only facts, like the item itself: a row is a ruling (text set) or the withdrawal
@@ -811,6 +847,37 @@ CREATE TABLE IF NOT EXISTS remote_agent_item_rulings (
   from_node_path TEXT,
   created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
   CHECK ((withdraws IS NULL) = (text IS NOT NULL))
+);
+
+-- Ends of an item: an operator's statement that nothing more will happen on it. Append-only,
+-- like rulings: no row is updated or deleted, and nothing writes one by itself. from_run_id
+-- has no foreign key, so run cleanup keeps the end.
+CREATE TABLE IF NOT EXISTS remote_agent_item_ends (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  -- Recording order; timestamps tie within a millisecond and `id` is random.
+  seq BIGSERIAL NOT NULL UNIQUE,
+  item_id UUID NOT NULL REFERENCES remote_agent_items(id),
+  reason TEXT NOT NULL,
+  by_declared TEXT,
+  by_user_id TEXT,
+  via TEXT NOT NULL,
+  from_run_id TEXT,
+  from_node_path TEXT,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- The runs an end saw on its item and below its runs, copied in the transaction that records
+-- it, each with its execution_claim, the run's metadata claim that every resume writes fresh.
+-- The end holds while every run in the item's tree is one it saw, unresumed since, and none is live: a run created or resumed later, even by a
+-- transaction that overlapped the end's, opens the item while that run exists. The rule reads
+-- only the runs that exist, so deleting a run changes nothing stored: deleting runs the end
+-- saw leaves it holding, and deleting the run that opened the item makes it hold again.
+-- run_id has no foreign key, so run cleanup keeps the row.
+CREATE TABLE IF NOT EXISTS remote_agent_item_end_runs (
+  end_id TEXT NOT NULL REFERENCES remote_agent_item_ends(id),
+  run_id TEXT NOT NULL,
+  execution_claim TEXT,
+  PRIMARY KEY (end_id, run_id)
 );
 
 -- The merge of an item's change, as the forge reported it to the caller that recorded it.
@@ -839,6 +906,27 @@ CREATE TABLE IF NOT EXISTS remote_agent_item_landings (
   from_run_id TEXT,
   from_node_path TEXT,
   recorded_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- An item's change (`archon workflow change`, or an applied `archon forge pr.create` on a run
+-- with the item): the forge's identity of the change proposed for it, such as a pull request
+-- URL. A run's end reads the forge through it and records a merge it reports. One row per
+-- item; recording again replaces the row. from_run_id has no foreign key, so run cleanup
+-- keeps the fact.
+CREATE TABLE IF NOT EXISTS remote_agent_item_changes (
+  item_id UUID PRIMARY KEY REFERENCES remote_agent_items(id),
+  change TEXT NOT NULL,
+  from_run_id TEXT,
+  from_node_path TEXT,
+  recorded_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- An item's priority (`archon workflow priority`): the row existing means the item has its
+-- own priority. An item `part_of` one with priority has it too. A queued start of an item
+-- with priority goes ahead of ordinary ones on its resource and host; queue_position on the
+-- start requests is unchanged, so an older binary still admits in its own order.
+CREATE TABLE IF NOT EXISTS remote_agent_item_priorities (
+  item_id UUID PRIMARY KEY REFERENCES remote_agent_items(id)
 );
 
 -- One row per item tracker destination ('tracker:<project>'). The row exists once the
@@ -915,6 +1003,21 @@ CREATE TABLE IF NOT EXISTS remote_agent_item_asks (
   replaced_by_run_id TEXT
 );
 
+-- Start-limit resets (#6109): a run completed on an item that has a start limit or a grant,
+-- recorded under the admission lock in the write that completes it. A limit whose resetOn
+-- names the workflow counts only the starts after it: requests with a queue_position above
+-- after_position, and those in queued_ids (a JSON array), which were still waiting at the
+-- reset and run after it. Event order, not time, so a reset in the same second as a start is
+-- exact. Kept apart from the run row, which run cleanup deletes. Rows are only inserted.
+CREATE TABLE IF NOT EXISTS remote_agent_start_limit_resets (
+  id BIGSERIAL PRIMARY KEY,
+  item_id UUID NOT NULL REFERENCES remote_agent_items(id),
+  workflow_name TEXT NOT NULL,
+  reset_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  after_position BIGINT NOT NULL,
+  queued_ids TEXT NOT NULL
+);
+
 -- Waits: what a completed run said its item now waits for outside Archon (returns.waits).
 -- A row opens in the write that completes the run and closes once: met by an accepted
 -- event (met_by_* name the receipt binding it started, written in the same transaction),
@@ -938,6 +1041,11 @@ CREATE TABLE IF NOT EXISTS remote_agent_item_waits (
   met_by_binding_id TEXT,
   replaced_by_run_id TEXT
 );
+-- The issue or pull request a wait names (kind 'pr' or 'issue', and its number), so a
+-- binding that maps no item finds it by the event's subject. NULL when the wait names
+-- none, as a check wait does, and on rows written before the columns existed.
+ALTER TABLE remote_agent_item_waits ADD COLUMN IF NOT EXISTS subject_kind TEXT;
+ALTER TABLE remote_agent_item_waits ADD COLUMN IF NOT EXISTS subject_number INTEGER;
 
 -- The surface a state write outside a run came through (cli, api, ...). Nullable:
 -- rows written before it existed came through the CLI.
@@ -981,10 +1089,15 @@ ALTER TABLE remote_agent_workflow_node_sessions ADD COLUMN IF NOT EXISTS model T
 -- Personal access tokens
 CREATE INDEX IF NOT EXISTS idx_api_tokens_user
   ON remote_agent_api_tokens(user_id);
+-- Start-limit resets: the latest reset of a workflow on an item
+CREATE INDEX IF NOT EXISTS idx_start_limit_resets_item
+  ON remote_agent_start_limit_resets(item_id, workflow_name);
 
 -- Item rulings
 CREATE INDEX IF NOT EXISTS idx_item_rulings_item_id
   ON remote_agent_item_rulings(item_id);
+CREATE INDEX IF NOT EXISTS idx_item_ends_item_id
+  ON remote_agent_item_ends(item_id);
 
 -- Item links
 CREATE UNIQUE INDEX IF NOT EXISTS idx_item_links_active
@@ -1076,6 +1189,11 @@ CREATE INDEX IF NOT EXISTS idx_workflow_runs_conversation
   ON remote_agent_workflow_runs(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
   ON remote_agent_workflow_runs(status);
+-- The dashboard lists one codebase's runs newest first, and counts them by status.
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_codebase_started
+  ON remote_agent_workflow_runs(codebase_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_codebase_status
+  ON remote_agent_workflow_runs(codebase_id, status);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent_conv
   ON remote_agent_workflow_runs(parent_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_user_id

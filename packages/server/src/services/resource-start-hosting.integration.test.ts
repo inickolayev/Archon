@@ -38,7 +38,7 @@ import { RESOURCE_START_METADATA_KEY } from '@archon/workflows/schemas/resource-
 import { HeadlessPlatform } from '@archon/core/workflows/headless-platform';
 import { registerWebhookSourceRoutes } from '../routes/webhooks';
 import { createServerResourceStartHost } from './resource-start-hosting';
-import { loadWebhookSourcePlugins } from './webhook-source-plugins';
+import { loadWebhookSourcePlugins } from '@archon/core/workflows/source-plugins';
 import {
   startWorkflowContinuationScheduler,
   stopWorkflowContinuationScheduler,
@@ -227,6 +227,7 @@ async function fixture(
       acceptReceipt: input => workflowHost.deps.store.acceptStartReceipt(input),
       isKnownUser: async id => (await workflowHost.records.users.getUserById(id)) !== null,
       hasDeliveryReceipt: hasStartReceiptForDelivery,
+      getReceipt: getStartReceipt,
     }),
     autoDrain ? (): void => void host.requestDrain() : undefined
   );

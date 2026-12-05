@@ -84,8 +84,9 @@ The file `.archon/scripts/fetch-github-pages.ts` is loaded and executed with
    directory Archon keeps in the run's artifact directory; see
    [Dependencies](#dependencies-uv-only) for why.
 4. **Capture.** `stdout` (with the trailing newline stripped) becomes
-   `$nodeId.output`. On a successful run, `stderr` is logged as a warning and
-   posted to the conversation but does **not** fail the node. A non-zero exit
+   `$nodeId.output`. On a successful run, the last 2,000 characters of
+   `stderr` are logged as a warning and posted to the conversation, but stderr
+   does **not** fail the node. A non-zero exit
    code fails the node; on failure, tails of both streams are surfaced in the
    error message (`Script node 'X' failed [exit N]: [stderr] ... [stdout] ...`),
    sharing a ~2 KB diagnostic budget — stderr keeps priority, stdout gets the
@@ -264,11 +265,15 @@ Archon provides the `archon:script` module to every `runtime: bun` script: named
 | `outcomes()` | The engine's listing of what each node of the run has recorded (`$NODE_OUTCOMES_FILE`) |
 | `trigger.fire(binding, inputs, options)` | Fires a trigger binding (`archon trigger fire`) and returns the admission its request got |
 | `notice(text, labels)` | Tells whoever watches attention with `--notices` what the run did (`archon workflow notice`). The run does not pause |
-| `item()` | The [item](/reference/cli/#items) the run belongs to (`archon workflow runs --item-of`): its runs, open questions, and answers with rulings, oldest first, and its links; `null` when the run is on no item. See [Reading the item a run belongs to](/reference/workflow-language/#reading-the-item-a-run-belongs-to) |
+| `item()` | The [item](/reference/cli/#items) the run belongs to (`archon workflow runs --item-of`): its runs, open questions, and answers with rulings, oldest first, and its links; `null` when the run is on no item. Each run's `pack` names its pack's `key` and its workflow's `name:` within the pack; `pack.workflow` is the same whether the pack is in the project or installed. See [Reading the item a run belongs to](/reference/workflow-language/#reading-the-item-a-run-belongs-to) |
+| `repository()` | The repository the run acts on, the one its `forge(...)` calls are for: `{ host, path }` as the forge plugin names it, or `null` when the project has no forge. See [The run's repository](#the-runs-repository) |
 | `items(query?)` | The items of the run's project with a run started in a window (`archon workflow items`), each read as `item()` reads one, a page at a time: `{ window, items, next }`; pass `next` as `after` for the following page. See [Reading a project's items over a window](/reference/workflow-language/#reading-a-projects-items-over-a-window) |
+| `runResult(id)` | Another run of the run's project by its full id (`archon workflow result`): its `status`, `outcome`, and `result`, the value its `returns:` node gave or why it has none. See [Reading another run's result](/reference/workflow-language/#reading-another-runs-result) |
 | `linkItem({ kind, to })`, `linkItem({ kind, from })` | Records a link (`archon workflow link`) from the run's own item to `to`, or to it from `from` |
 | `recordMerge({ change, at, commit? })` | Records that the run's own item's change merged (`archon workflow merged`) |
 | `recordLanding(branch)` | Records the branch the run's own item's change lands on (`archon workflow landing`) |
+| `recordChange(change)` | Records the change proposed for the run's own item, such as its pull request URL (`archon workflow change`); a run's end on the item then records its merge however it was merged |
+| `recordTitle(title)` | Sets what the run's own item is called (`archon workflow title`); setting it again replaces it |
 
 Write `input('<name>')` with a string literal. Archon checks at load that every input a script reads is provided, and it reads `input('pr-number')` in the node's own script the way it reads `process.env.INPUTS_PR_NUMBER`. A computed name, or a read inside an imported module, is not checked.
 
@@ -297,7 +302,7 @@ Every function that calls the host throws `HostCommandError` when the CLI gives 
 
 **Notices.** `notice('Merged pull request 7', { kind: 'merged', pr: '7' })` records one line about what the run did; a reader of `archon workflow attention --watch --notices` sees it, and `--notices --since 24h` lists it later. Call it when something real happened, not on a pass that found nothing to do. The text is one line of at most 300 characters and a run may emit 50; past a bound the call throws `HostCommandError`, so catch it where a refused notice must not fail the node. See [Notices](/getting-started/operate/#notices-what-the-work-did).
 
-**Recording on the item.** `linkItem`, `recordMerge` and `recordLanding` run [`archon workflow link`](/reference/cli/#workflow-link), [`merged`](/reference/cli/#workflow-merged) and [`landing`](/reference/cli/#workflow-landing) with `--item-of` and the run's id, with the same refusals. So they write only on the item `item()` returns: the run's own item, or its root run's for a `workflow:` child, in that item's project whatever directory the script is in. A link goes from that item (`to:`) or to it (`from:`) and the other end is an item of the same project; a script cannot name another item to write on. They return what the command's `--json` form prints: `ItemLink & { created }`, `ItemMergeRecorded` (`{ merge, recorded }`) and `ItemLanding`. Recording a merge on an item that already carries one keeps the first and returns `recorded: false`; recording a landing again replaces it. A refusal throws `ItemWriteError`, a `HostCommandError` whose `reason` is the CLI's `error`, such as `self_link` or `unknown_kind`; on a run that is on no item it is `no_item`, and nothing is written.
+**Recording on the item.** `linkItem`, `recordMerge`, `recordLanding`, `recordChange` and `recordTitle` run [`archon workflow link`](/reference/cli/#workflow-link), [`merged`](/reference/cli/#workflow-merged), [`landing`](/reference/cli/#workflow-landing), [`change`](/reference/cli/#workflow-change) and [`title`](/reference/cli/#workflow-title) with `--item-of` and the run's id, with the same refusals. So they write only on the item `item()` returns: the run's own item, or its root run's for a `workflow:` child, in that item's project whatever directory the script is in. A link goes from that item (`to:`) or to it (`from:`) and the other end is an item of the same project; a script cannot name another item to write on. They return what the command's `--json` form prints: `ItemLink & { created }`, `ItemMergeRecorded` (`{ merge, recorded }`), `ItemLanding`, `ItemChange` and, for `recordTitle`, the item (`{ id, projectKey, key, title }`). Recording a merge on an item that already carries one keeps the first and returns `recorded: false`; recording a landing or a change again replaces it. A refusal throws `ItemWriteError`, a `HostCommandError` whose `reason` is the CLI's `error`, such as `self_link` or `unknown_kind`; on a run that is on no item it is `no_item`, and nothing is written.
 
 **Types in an editor.** `archon script types --out archon-script.d.ts` writes the module's declaration: every export above, and the request and result type of every forge operation. Include that file in the `tsconfig.json` that covers your scripts, and a wrong operation name, request field or result field is a compile error. The file describes the Archon that wrote it, so write it again after an upgrade; `--check` exits 1 when it is stale.
 
@@ -307,7 +312,11 @@ The preload only makes the module resolve. A script still reads its inputs from 
 
 **Where it sits.** The script API is the author-facing entry of Archon's SDK family: what code running inside a workflow calls. It has no dependencies and speaks only the CLI wire. The host-facing entry, for a program that embeds the engine to define, run, govern and query workflows, is separate and is not part of this module. Every export of `archon:script` is public contract; the declaration `archon script types` writes is the complete list.
 
-**Container runs.** A script in a [container execution](/guides/container-isolation/) imports the module the same way, and `input`, `emit`, `refuse`, `outcomes` and the accessors work. A container run does not receive `ARCHON_CLI_COMMAND`, so `forge`, `state`, `trigger.fire`, `notice`, `item`, `linkItem`, `recordMerge` and `recordLanding` throw `HostCommandError` there.
+**Container runs.** A script in a [container execution](/guides/container-isolation/) imports the module the same way, and `input`, `emit`, `refuse`, `outcomes` and the accessors work. A container run does not receive `ARCHON_CLI_COMMAND`, so `forge`, `state`, `trigger.fire`, `notice`, `item`, `linkItem`, `recordMerge`, `recordLanding` and `recordChange` throw `HostCommandError` there, and so does `repository`, which a container run is not given.
+
+#### The run's repository
+
+`repository()` answers from the run, never from the checkout's git remotes. When the pack declares [`forge.repository`](/reference/workflow-language/#pack-forge-needs) and the run sets both of those inputs, it is the repository they name. Otherwise it is the project's registered repository URL, resolved through `forge('resolve')`, and `null` when the project has none or no forge plugin claims it. It answers on a run with no item too. Pass the result unchanged as a later forge request's `repo`. A container run cannot call it; it throws `HostCommandError`, as `item()` does. A script in another language reads the `ARCHON_RUN_REPOSITORY` environment variable, a JSON `RunRepositorySource`: `{"repo":{"host":…,"path":…}}`, `{"remote":"<url>"}` or `null`, and empty in a container run. A `remote` is the registered URL without any credentials it was registered with; `archon forge resolve` turns it into a repository.
 
 ### Frozen source integrity
 
@@ -332,6 +341,33 @@ Named scripts derive their runtime from the file extension:
 The `runtime:` declared on the node **must match the file's extension** — the
 validator rejects `runtime: uv` pointing at a `.ts` file, and vice versa. For
 inline scripts, you can use any language that the chosen runtime supports.
+
+## Offer a script to an agent as a tool
+
+A `script:` node runs at a fixed point in the graph. When the agent should decide whether and when to run a script, declare the script as a tool on the agent's node instead:
+
+```yaml
+nodes:
+  - id: inspect
+    prompt: Look up the checks of pull request $ARGUMENTS and say whether they are green.
+    tools:
+      lookup_checks:
+        description: Get the check status of a pull request
+        script: lookup-checks
+        input_schema: { type: object, properties: { pr: { type: integer } }, required: [pr] }
+        output_schema: { type: object, properties: { green: { type: boolean } }, required: [green] }
+```
+
+The script reads the call's arguments as JSON from stdin and prints its result as JSON:
+
+```ts
+// .archon/scripts/lookup-checks.ts
+const { pr } = JSON.parse(await Bun.stdin.text());
+const checks = await Bun.$`gh pr checks ${pr} --json state`.json();
+console.log(JSON.stringify({ green: checks.every(check => check.state === 'SUCCESS') }));
+```
+
+Write a tool so it is safe to rerun: a retried attempt starts the node over and the agent calls it again. Tools that write are not supported yet. [Script tools](/reference/workflow-language/#script-tools) has the fields, what the agent sees when a call fails, and the event each call records.
 
 ## Dependencies (uv only)
 
@@ -487,6 +523,11 @@ passes through normally. `uv`-launched Python subprocesses do not auto-load
 (see [Dependencies](#dependencies-uv-only)). See [Security Model](/reference/security/#target-repo-env-isolation)
 for the full story.
 
+A `.env` or `.env.*` file inside a workflow, command or script directory, or an
+installed pack, is never copied into a run's frozen source. Archon logs the path
+of each one it leaves out (`workflow.source_capture_env_file_skipped`), never its
+contents. A script gets its environment from Archon, not from a file beside it.
+
 ## Validation
 
 `archon validate workflows <name>` checks script nodes for:
@@ -521,11 +562,12 @@ parses the upstream classifier's JSON, filters, and forwards a clean payload:
       items:
         type: array
         items: { type: object }
+    required: [items]
 
 - id: filter
   script: |
-    const upstream = JSON.parse(process.env.UPSTREAM ?? '{}');
-    const high = (upstream.items ?? []).filter(i => i.severity === 'high');
+    const upstream = $classify.output;
+    const high = upstream.items.filter(i => i.severity === 'high');
     console.log(JSON.stringify(high));
   runtime: bun
   depends_on: [classify]
@@ -536,9 +578,8 @@ parses the upstream classifier's JSON, filters, and forwards a clean payload:
   when: "$filter.output != '[]'"
 ```
 
-*(Note: to actually populate `UPSTREAM` you'd inline-substitute
-`$classify.output` into the script body. The example above illustrates the
-shape.)*
+`$classify.output` is substituted as a JSON literal, so the script reads it by
+[direct assignment](#variable-substitution-in-scripts).
 
 ### Reusable helper in `~/.archon/scripts/`
 

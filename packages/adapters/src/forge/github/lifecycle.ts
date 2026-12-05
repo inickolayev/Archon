@@ -12,13 +12,19 @@
 import type { ForgeMutationRequest, ForgeResponse } from '@archon/forge/operations';
 import { GitHubError, githubErrorDetail, type Fetch, type Sleep } from './api';
 import { handleGithubChecksRerun } from './checks-rerun';
-import { refused, unknown, unverified, type Submit } from './mutation-outcome';
-import { createPullRequest, editPullRequestBody, setDraftState } from './pull-requests';
+import { refused, unknown, unreadable, type Submit } from './mutation-outcome';
+import {
+  closePullRequest,
+  createPullRequest,
+  editPullRequestBody,
+  setDraftState,
+} from './pull-requests';
 import { mergePullRequest } from './merge';
 import { upsertComment } from './comments';
 import { replyOnThread, resolveThread } from './review-threads';
 import { submitReview } from './reviews';
 import { putAttachment } from './attachments';
+import { addAssignee, removeAssignee } from './assignees';
 import {
   addLabel,
   closeWorkItem,
@@ -53,6 +59,10 @@ export async function handleGithubMutation(
         return await addLabel(request, fetchImpl, token, submit);
       case 'workitem.label.remove':
         return await removeLabel(request, fetchImpl, token, submit);
+      case 'workitem.assignee.add':
+        return await addAssignee(request, fetchImpl, token, submit);
+      case 'workitem.assignee.remove':
+        return await removeAssignee(request, fetchImpl, token, submit);
       case 'repo.label.ensure':
         return await ensureLabel(request, fetchImpl, token, submit);
       case 'pr.merge':
@@ -64,6 +74,8 @@ export async function handleGithubMutation(
       case 'pr.ready':
       case 'pr.draft':
         return await setDraftState(request, fetchImpl, token, submit);
+      case 'pr.close':
+        return await closePullRequest(request, fetchImpl, token, submit);
       case 'comment.upsert':
       case 'workitem.comment.upsert':
         return await upsertComment(request, fetchImpl, token, submit);
@@ -81,9 +93,15 @@ export async function handleGithubMutation(
         return await putAttachment(request, fetchImpl, token, submit);
     }
   } catch (cause) {
-    const error = githubErrorDetail(cause);
+    // An acknowledged write whose read-back has no catch of its own lands here.
     if (progress.phase === 'acknowledged')
-      return unverified(request, error.message, 'the acknowledged write may remain');
+      return unreadable(
+        request,
+        'The acknowledged write could not be confirmed',
+        cause,
+        'the acknowledged write may remain'
+      );
+    const error = githubErrorDetail(cause);
     if (
       progress.phase === 'submitted' &&
       !(cause instanceof GitHubError && cause.definitiveRefusal)

@@ -64,7 +64,7 @@ import * as subprocess from './subprocess';
 function createMockStore(): IWorkflowStore {
   return workflowStoreDouble<IWorkflowStore>({
     listSkippedItemStarts: mock<IWorkflowStore['listSkippedItemStarts']>(async () => []),
-    listWaitedItemHolders: mock<IWorkflowStore['listWaitedItemHolders']>(async () => []),
+    listUnfinishedRuns: mock<IWorkflowStore['listUnfinishedRuns']>(async () => []),
     releasePausedRunSlot: mock<IWorkflowStore['releasePausedRunSlot']>(() =>
       Promise.resolve({ released: false })
     ),
@@ -97,6 +97,7 @@ function createMockStore(): IWorkflowStore {
         parent_run_id: null,
         output_root: null,
         checkout_baseline: null,
+        files_retired_at: null,
         item_id: null,
         adopted_from_run_id: null,
       })
@@ -132,6 +133,7 @@ function createMockStore(): IWorkflowStore {
         parent_run_id: null,
         output_root: null,
         checkout_baseline: null,
+        files_retired_at: null,
         item_id: null,
         adopted_from_run_id: null,
       })
@@ -267,6 +269,7 @@ function makeWorkflowRun(id: string): WorkflowRun {
     parent_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
     item_id: null,
     adopted_from_run_id: null,
   };

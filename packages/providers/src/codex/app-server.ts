@@ -24,6 +24,7 @@ import type { ServerNotification } from './protocol/ServerNotification';
 import type { ServerRequest } from './protocol/ServerRequest';
 import type { CodexBinary } from './binary-resolver';
 import { terminateTree } from '@archon/paths/plugin-process';
+import { envPathKey } from '@archon/paths/env-path';
 
 const TOOL_CALL_METHOD = 'item/tool/call';
 
@@ -39,7 +40,12 @@ export type ProcessGroupOwner = 'connection' | 'host';
 export type Spawner = (
   command: string,
   args: string[],
-  options: { env: Record<string, string>; stdio: ['pipe', 'pipe', 'pipe']; detached: boolean }
+  options: {
+    env: Record<string, string>;
+    stdio: ['pipe', 'pipe', 'pipe'];
+    detached: boolean;
+    windowsHide: boolean;
+  }
 ) => ChildProcessWithoutNullStreams;
 
 type Method = ClientRequest['method'];
@@ -159,11 +165,6 @@ export async function settlesWithin(promise: Promise<unknown>, ms: number): Prom
   return result;
 }
 
-/** The env key that holds PATH: `Path` on Windows when the parent spelled it so. */
-function pathKey(env: Record<string, string>): string {
-  return Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH';
-}
-
 function parseObjectFrame(line: string): Record<string, unknown> {
   const parsed: unknown = JSON.parse(line);
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -281,12 +282,13 @@ export class AppServerConnection {
   ): AppServerConnection {
     const childEnv = { ...env };
     if (binary.pathDirs.length > 0) {
-      const key = pathKey(childEnv);
+      const key = envPathKey(childEnv);
       childEnv[key] = [...binary.pathDirs, childEnv[key]].filter(Boolean).join(delimiter);
     }
     const child = spawner(binary.path, ['app-server', ...args], {
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
       detached: process.platform !== 'win32' && processGroupOwner === 'connection',
     });
     return new AppServerConnection(child, childEnv, protectedEnvKeys, runId, processGroupOwner);

@@ -136,6 +136,7 @@ curl http://localhost:3090/api/health
 | GET | `/api/conversations/{id}/messages` | List messages in a conversation |
 | POST | `/api/conversations/{id}/message` | Send a message to a conversation (JSON, or multipart with attachments; the text may be empty when a recording is attached, which is transcribed into the message) |
 | POST | `/api/conversations/{id}/stop` | Call off the turn running in a conversation; `{ stopped: false }` when nothing was running |
+| POST | `/api/conversations/{id}/cancel` | Stop the chat reply a turn id names; returns whether it was stopped |
 | GET | `/api/conversations/{id}/image` | The bytes of the image at `?path=` that a reply named, re-validated against the conversation's own roots; `404` for any refusal |
 
 ### List Conversations
@@ -177,7 +178,17 @@ curl -X POST http://localhost:3090/api/conversations/{id}/message \
   -d '{"message": "What does this codebase do?"}'
 ```
 
-The message is dispatched to the orchestrator asynchronously. The response confirms dispatch -- actual AI responses arrive via SSE streaming or can be polled via the messages endpoint.
+The message is dispatched to the orchestrator asynchronously. The response confirms dispatch -- actual AI responses arrive via SSE streaming or can be polled via the messages endpoint. Its `turnId` names the reply this message started or queued; a stop names the reply by it. A conversation created with a `message` returns the same `turnId`, and the SSE `conversation_lock` event a reply emits when it starts carries its `turnId` too.
+
+### Stop a Reply
+
+```bash
+curl -X POST http://localhost:3090/api/conversations/{id}/cancel \
+  -H "Content-Type: application/json" \
+  -d '{"turnId": "<turnId from the send>"}'
+```
+
+Aborts the provider call of the reply `turnId` names while it is in progress, so it stops spending. The partial reply stays in the conversation, followed by a `Response stopped.` message with category `chat_interrupted`, and the next message continues the same conversation. Messages already queued behind the stopped reply still run, and a stop never stops them: it stops only the reply it names. The response is `{"cancelled": true}` when that reply was stopped and `{"cancelled": false}` when it is not in progress (it ended, has not started, or was already stopped). A request without `turnId` is refused with 400. It needs the same access as sending a message.
 
 ### Get Messages
 
@@ -211,12 +222,13 @@ Performs a soft delete -- the conversation is hidden but not destroyed.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/codebases` | List codebases with one representative per resolved repository remote |
+| GET | `/api/codebases` | List codebases with one representative per resolved repository remote. Each has `item_packs`: the keys of the workflow packs with a run on an item of the project, empty when it has none, or null on every codebase when the item runs could not be scanned (the list still answers) |
 | GET | `/api/codebases/{id}` | Get a single codebase |
 | POST | `/api/codebases` | Register a codebase (clone or local path) |
 | PATCH | `/api/codebases/{id}` | Rename a codebase |
 | DELETE | `/api/codebases/{id}` | Delete a codebase after container cleanup |
 | GET | `/api/codebases/{id}/environments` | List isolation environments for a codebase |
+| GET | `/api/codebases/{id}/forge` | The codebase's repository on its forge, as `ProjectForge`: `none` for a folder, a remote no forge plugin claims, or a remote whose plugin does not declare `repo.overview`, `unresolved` with the error when the forge could not be determined, or `forge` with the plugin that answered and its [`repo.overview`](/reference/forge/#work-item-writes), which is `ok` with the facts and counts or `failed` with the error kind and a remedy. A successful read answers the same codebase and user for 60 seconds from when it arrives, and a request made while a read is in flight joins it, except a refresh, which joins only another refresh. `?refresh=true` reads the forge again inside that time and later requests get its answer; refreshes that arrive together share one read, however long it takes, and a refresh that fails leaves nothing cached. The read uses the caller's own forge credential. With per-user GitHub on, a GitHub-family read of a github.com repository (including one addressed as `github.com:443`) uses only the caller's own github.com token, under whichever variable the read selects, including a configured `token_env`. A connected user's read for another GitHub host such as GitHub Enterprise gets a `no_credential` failure, never the server's shared credential nor a github.com token. So does a user with no connected token, unless `ARCHON_ALLOW_ORG_GITHUB_TOKEN_FALLBACK` is set, which gives them the server's shared credential as it does a run. A read on another forge takes its credential from the server's environment and never receives the caller's GitHub token, even under a GitHub-style variable such as `GH_TOKEN`. Where web authentication is required a caller whose identity cannot be resolved gets 401, or 503 when the identity backend is unavailable, rather than a read with a shared one |
 | POST | `/api/codebases/base-branch` | Inspect the remote default branch without registering a project |
 | GET | `/api/codebases/{id}/config` | Get a codebase's merged config (defaults, global and its `.archon/config.yaml`) with secrets removed; `envKeys` lists its `env:` key names only |
 | GET | `/api/codebases/{id}/env` | List a codebase's environment variable keys (values are never returned) |
@@ -297,7 +309,8 @@ Returns the active isolation environments (worktrees and containers) associated 
 | PUT | `/api/workflows/{name}` | Save (create or update) a workflow |
 | DELETE | `/api/workflows/{name}` | Delete a user-defined workflow |
 | GET | `/api/workflows/{name}/nodes/{nodeId}/source` | The command file, script file, or inline prompt/bash body one node runs, resolved in the workflow's own context |
-| GET | `/api/packs/{pack}/graph` | A pack's [stage graph](/guides/workflow-triggers/#see-how-a-packs-stages-connect) as `PackGraph`: its stages with their outcomes and nodes, and the run-ended arrows between them, each active or declared and inactive. `codebaseId` (required) names the project the pack is discovered from and its arrows launch in; `workflowSource` (an absolute directory, optional) discovers the pack there instead, as a binding's `launch.discoveryCwd` does. 400 for a relative `workflowSource`; 404 for an unknown codebase or a pack with no workflow there; 422 naming the file for a trigger file that cannot be read, or for run-ended files under `store: files`. The same read as `archon pack graph --json` |
+| GET | `/api/observing` | What this install reads for event bindings without receiving webhooks, as `Observing`: `sources`, the observing sources of the file the server started with (`ARCHON_WEBHOOK_SOURCES`), each with its interval, the label reads its bindings name and the label bindings it cannot read with why; `lastPass`, the last pass the wake watcher recorded with its failures, null when none is recorded or its record does not read; and `lastPassUnreadable`, why a record that exists could not be read or validated, null otherwise. The reads are the whole install's, not a project's. It does not say whether a scheduler job runs the watcher: `archon workflow wake schedule status` does |
+| GET | `/api/packs/{pack}/graph` | A pack's [stage graph](/guides/workflow-triggers/#see-how-a-packs-stages-connect) as `PackGraph`: its stages with their outcomes and nodes, and the run-ended arrows between them, each active or declared and inactive. A stage, outcome value and node carry the workflow's `display:` words as written, absent when it has none, and the pack's document its groups, `words` and `exit`. A stage's `options` are the options every ask of it offers, its declared `returns.options` in order, each with its `label` when it declares one, then the reserved `other`; null when it declares none. `codebaseId` (required) names the project the pack is discovered from and its arrows launch in; `workflowSource` (an absolute directory, optional) discovers the pack there instead, as a binding's `launch.discoveryCwd` does. 400 for a relative `workflowSource`; 404 for an unknown codebase or a pack with no workflow there; 422 naming the file for a trigger file that cannot be read, or for run-ended files under `store: files`. The same read as `archon pack graph --json` |
 | DELETE | `/api/workflows/{name}/node-sessions` | Reset persisted per-node provider sessions with optional `scope` and `node` filters; omitting `scope` requires `confirm=all-scopes`, and returns `403` when conversations are private ([Security](/reference/security/#adapter-authorization)); there `scope` must name an existing conversation, and a web or CLI one must be the caller's own (chat and forge conversations need no ownership) |
 
 #### List Workflows
@@ -370,7 +383,8 @@ Only user-defined workflows can be deleted. Bundled defaults cannot be removed.
 |--------|------|-------------|
 | POST | `/api/workflows/{name}/run` | Run a workflow (JSON or multipart). A start the engine refuses (a workflow that does not resolve, a missing required input, an undeclared input, an unmet `requires:`) returns **400** with the engine's reason, and nothing is written or queued; for the input refusals it is the text `archon workflow run` prints. A start that names `adopt_run_id`, whose conversation sits in a worktree, or that continues a paused run of the same workflow in the conversation, is judged on the definition it will run and is answered on the conversation after a **200** |
 | GET | `/api/workflows/runs` | List workflow runs |
-| GET | `/api/workflows/runs/{runId}` | Get run details with events (provider events are served by the route below). `run.nodes[]` is the engine's per-node state; a `workflow:` fan-out node also carries `fan_out_outcome`, its [per-slot record and tally](/reference/workflow-language/#a-completed-fan-out-node-is-not-completed-child-work). A loop body node in `nodes[]` holds its latest round; `run.loop_rounds[]` lists every round of each `loop_group` the run entered, with its body nodes' state, timing and output, and is absent for a run with no loop. See [node execution records](/reference/node-execution/) for event fields, reporting availability, and cost scope |
+| GET | `/api/workflows/runs/{runId}` | Get run details with events (provider events are served by the route below). `run.nodes[]` is the engine's per-node state; a `workflow:` fan-out node also carries `fan_out_outcome`, its [per-slot record and tally](/reference/workflow-language/#a-completed-fan-out-node-is-not-completed-child-work). A loop body node in `nodes[]` holds its latest round; `run.loop_rounds[]` lists every round of each `loop_group` the run entered, with its body nodes' state, timing and output, and is absent for a run with no loop. `run.known_paths[]` names the directories the run's record holds (`worktree`, `run_artifacts`, `artifact_runs`, `workflow_source`), derived per request for display only; a kind is absent when the run does not record that directory. See [node execution records](/reference/node-execution/) for event fields, reporting availability, and cost scope |
+| GET | `/api/workflows/runs/records` | The records of up to 100 runs without their events: `?runId=` repeated once per run. Each record has the run's `status`, `completed_at`, its terminal record's `returns` (absent without one), `node_outcomes` (every node invocation with a completed node's structured output, as `$NODE_OUTCOMES_FILE` lists them), `loop_iterations` (each loop iteration started, its `group`, bound and whether it completed) and `running` (the steps running now, in start order). `?outputKey=` and `?resultKey=`, each repeatable, keep only those top-level fields of each output and of the result. An unknown id is listed under `missing`, a run whose events do not fold under `unreadable`. More than 100 ids returns **400** |
 | GET | `/api/workflows/runs/{runId}/provider-events` | The run's provider events as `{events: ProviderEventRecord[]}`: each is `{runId, stepName, attemptId, seq, observedAt, event}`, grouped by node and in emission order within one. `?step=` limits it to one node. `?attemptId=&afterSeq=` (both, and with `step`) returns only the events after that one: the attempt's later events and every later attempt's. Rows written before the engine recorded envelopes come back translated, with `attemptId: null`. Returns **400** for a partial cursor |
 | GET | `/api/runs/{runId}/artifacts` | List artifact files produced by a run |
 | GET | `/api/artifacts/{runId}/{filename}` | Read an artifact's bytes, typed from its extension (SVG, HTML and XML are served as `text/plain`; unknown types as a download); encode the complete relative filename, including slashes, as one path value |
@@ -383,14 +397,30 @@ Only user-defined workflows can be deleted. Bundled defaults cannot be removed.
 | POST | `/api/workflows/runs/{runId}/respond` | Resolve a paused gate with one of its declared decisions |
 | POST | `/api/workflows/runs/{runId}/answer` | Answer a paused attention wait in its declared form, naming the exact occurrence; `recommended: true` chooses the option it recommends, and `as` records a self-declared answerer |
 | POST | `/api/workflows/runs/{runId}/signal` | Signal an external event wait; use `occurrence` for an exact match |
-| DELETE | `/api/workflows/runs/{runId}` | Delete a terminal run and its events |
+| POST | `/api/workflows/runs/{runId}/end-turn` | Record a request to end the turns of stalled tool calls or background work; send `{"stalls":[{"streamId":"STREAM_ID","toolCallId":"TOOL_CALL_ID","raisedAt":"RAISED_AT"}]}`, copying the three values from the stall rows you saw. The run stays running and a live owner ends a turn only if that exact stall is still active. Returns **400** when the run has nothing stalled to end, and **409** when those stalls changed since that view, the run stopped, or its attention is unreadable |
+| DELETE | `/api/workflows/runs/{runId}` | Delete a terminal run, its events and [its files](/reference/database/#a-runs-files-on-disk). Returns **400** with the reason, and deletes nothing, for a run that is not terminal, left asks or waits open on its item, has a `workflow:` sub-run, at any depth, that has not ended, or is adopted by a run that has not ended. A **200** means the row is deleted; `files.failed` lists each path still on disk with its error, and `files.unlocated` names a run whose files could not be located |
 
 For `/signal`, send `{ "event": "checks.complete", "occurrence": "<metadata.wait.pauseId>", "payload": { "conclusion": "success" } }`. The occurrence identifies the exact wait, including when deadlines repeat. The legacy `resumeAt` selector remains accepted and is required when `occurrence` is omitted; it cannot distinguish two occurrences with the same event and deadline. If both selectors are supplied, both must match. Waits persisted without a `pauseId` can still be signaled using `resumeAt`.
 
-`GET /api/workflows/runs` rejects the entire list if any row it reads has an unsupported
-persisted status. It returns HTTP 500 (`Failed to list workflow runs`), with no partial list;
+Without `open=true`, `GET /api/workflows/runs` rejects the entire list if any row it reads has
+an unsupported persisted status. It returns HTTP 500 (`Failed to list workflow runs`), with no partial list;
 it never silently drops the offending row. Server logs record `WorkflowStatusReadError` with
 the offending run ID and exact stored value; the HTTP error does not include those details.
+
+With `open=true`, unreadable failed candidates (including an invalid required `started_at`)
+are excluded and server logs record
+`open_work_run_normalization_failed` with `workflowRunId`. An unreadable ancestor leaves its
+affected failed runs eligible; server logs record `open_work_ancestry_unreadable` with
+`workflowRunId` and `ancestorRunId`. These diagnostics omit stored contents and parser errors.
+Database query failures still return HTTP 500.
+The inbox leaves the stored run and its history unchanged. An ordinary listing returns HTTP 200
+for a run with a malformed `started_at` and serializes it as `started_at: null`; its HTTP 500
+described above applies only to unsupported persisted statuses.
+
+For `open=true`, `limit` follows the ordinary listing's parsing, fallback and clamping:
+an omitted or unreadable value uses 50, values below 1 become 1, and values above 200 are
+capped at 200. After that shared parse and clamp, the inbox truncates a fractional cap toward
+zero, so `limit=1.5` returns at most one run. The inbox does not add a separate HTTP 400 rule.
 
 Run responses expose `status` and `outcome` as separate fields. `status` is the execution
 lifecycle. `outcome` is the workflow-authored verdict (`"succeeded"`, `"failed"`, or `null`) and
@@ -421,10 +451,14 @@ a prefix without a selected project is refused. Full IDs select the exact run wi
 lookup; adoption still requires the same project. Unknown or ambiguous targets and non-terminal
 targets return HTTP 400 before uploads, history writes or queuing. Ambiguity errors list candidate
 IDs. Targets are checked again when execution begins, since their status can change while queued.
-If the conversation would continue an existing run, either declaration
-is refused before continuation or its fresh fallback. The refusal names the existing run: resume
-it with `/workflow resume <id>`, abandon it with `/workflow abandon <id>` before retrying, or
-use a conversation with no open run. An accepted fresh supersede records the replaced run ID in
+If the conversation holds a run of the same workflow it would continue, or several it would
+list, either declaration returns HTTP 400 before uploads, history writes or queuing, and is
+refused again at execution before any of those runs is resumed. The refusal names the existing
+runs: resume one with `/workflow resume <id>`, abandon it with `/workflow abandon <id>` before
+retrying, or use a conversation with no open run. Beside one run the conversation would only offer to
+resume, a failed run or one an operator paused, the declaration starts a fresh run and leaves that run
+as it is. A failed run can itself be the target, since it is terminal; a paused one cannot, so declare
+a different terminal run. An accepted fresh supersede records the replaced run ID in
 `adopted_from_run_id` and `metadata.continuation.mode: "supersede"` on the new run.
 
 For an execution-time continuation refusal, the launch response still returns HTTP 200 with `accepted: true`.
@@ -546,9 +580,10 @@ These routes record the decision and return. The server's continuation scheduler
 | POST | `/api/runs/{runId}/attention/labels` | Set or remove labels on the exact attention wait occurrence a run is paused at |
 | POST | `/api/attention/answer` | Answer the item a queue `ref` names, from `{ ref, choose?, recommended?, text? }`; `recommended: true` takes the place of `choose`. The only way to answer an [ask](/reference/workflow-language/#asks-decisions-a-run-leaves-on-its-item) a completed run left. 200 with `{ ref, action: "answer", unchanged, settled?, nothingStarted? }`, where `settled` is true when the answer closed the last open ask of its set and `nothingStarted: true` when that settlement started no [asks-settled binding](/guides/workflow-triggers/#start-a-different-stage-for-each-option), or with `runId`, `continues` and `cancelled` for an item a paused run holds; 400 when the answer does not fit the item; 404 when nothing the caller may answer has the ref; 409 when the item is closed, moved, takes no answer, or was answered differently |
 | POST | `/api/attention/withdraw` | Withdraw an ask, or the open [waits](/reference/workflow-language/#waits-what-an-item-waits-for-outside-archon) a run left (`wait:<run-id>`), by its `ref`, from `{ ref }`; it closes unanswered, or unmet, and a withdrawn wait starts nothing. 200 with `{ ref, action: "withdraw", unchanged, settled?, nothingStarted? }`, as for an answer; 400 for an item a paused run holds, which is answered instead; 404 when nothing the caller may withdraw has the ref; 409 when the ask was already answered or replaced, or the waits already met or replaced |
-| GET | `/api/items` | Read the [item](/reference/cli/#items) named by `key` in `project`: its runs, open waits, open questions, answers with rulings, and links, as `archon workflow runs --item --json` prints them; 404 when nothing has named the key. `project` takes a codebase id, a codebase name or a project key |
-| GET | `/api/items/window` | A page of the project's items with a run started in a window, as `archon workflow items --json` prints it: `{ window, items, next }`. Takes `project`, and either `since`/`until` (`archon metrics` syntax, default the last 30 days) or the `after` cursor a page returned, and `limit` (1 to 100, default 20). 400 for an unknown project, a malformed window or limit, or a cursor that is not one this read returned or is for another project |
+| GET | `/api/items` | Read the [item](/reference/cli/#items) named by `key` in `project`: its runs, open waits, open questions, answers with rulings, links, and its end while it holds, as `archon workflow runs --item --json` prints them; 404 when nothing has named the key. `project` takes a codebase id, a codebase name or a project key |
+| GET | `/api/items/window` | A page of the project's items with a run started in a window, as `archon workflow items --json` prints it: `{ window, items, next }`. Takes `project`, and either `since`/`until` (`archon metrics` syntax, default the last 30 days) or the `after` cursor a page returned, and `limit` (1 to 100, default 20). `states=<state,...>` keeps only the items whose `standing.state` is one of them, and `pack=<key>` only the items that count for that pack (`standing.pack`). With either, every item of the window is placed, the page comes most recently active first, and the answer carries `totals`, a count per state for the window (of that pack, when named); without them `totals` is null. The cursor carries neither, so name them on every page. 400 for an unknown project, a malformed window or limit, or a cursor that is not one this read returned or is for another project |
 | POST | `/api/items/rulings` | Record a ruling on the item named by `key` in `project`, from `{ project, key, text, as? }`: a decision made without a question, which every later read of the item shows with the answers. Writes the item if nothing named it yet. 201 with the ruling; 403 unless the caller is the operator or an admin; `as` declares the operator's name and is ignored for an identified user |
+| POST | `/api/items/ends` | [End](/reference/cli/#workflow-end) the item named by `key` in `project`, from `{ project, key, reason, as? }`: nothing more will happen on it, so its stop leaves the attention queue and the item read shows the end under `ended` until a run created or resumed on the item since, or a waiting start, opens it again. Never writes an item. 201 with the end; 400 for a blank reason, an unknown project, or an operator request without `as`; 403 unless the caller is the operator or an admin; 404 when nothing has named the key; 409 with `{ error, blocker }` while a run, a start, an ask or a wait on the item is active or waiting, `blocker` naming the first one; `as` declares the operator's name and is ignored for an identified user |
 | POST | `/api/items/rulings/{rulingId}/withdraw` | Withdraw a ruling, from `{ project?, as? }`. The ruling stays in the item read with `withdrawn` set. With `project`, a ruling on another project's item is refused with 400 and stays as it was; without it the id alone names the ruling. 200 with the ruling; 400 for an unknown project; 404 for no such ruling; 409 when it was already withdrawn; 403 unless the caller is the operator or an admin |
 
 List and count responses add a `degraded` array when a paused row or a descendant needed
@@ -601,8 +636,11 @@ Query parameters include status filters, date ranges, and pagination. Used by th
 contains an unsupported persisted status. Counts cover the filtered set before the status
 filter and pagination, so a bad row can fail the request even when it is outside the selected
 status or page. The response is HTTP 500 (`Failed to list dashboard runs`), with no partial
-list or counts. Server logs record `WorkflowStatusReadError` with an offending run ID and
-exact stored value; the HTTP error does not include those details.
+list or counts. Server logs record `WorkflowStatusReadError` with the exact stored value and,
+when the server can still find one, an offending run ID. The counts group by status without
+reading a run, so the server looks up a run with the unsupported status only when it rejects.
+If that lookup fails or the run was deleted in between, `workflowRunId` is `null`. The HTTP
+error does not include those details.
 
 Each run includes `active_nodes`, ordered by unresolved `node_started` event order. Completion,
 failure, and both skip lifecycle events remove a node; `node_suspended` keeps it active; a retrying start adds it again. Concurrent
@@ -610,6 +648,37 @@ nodes remain separate entries. The compatibility fields `current_step_name` and
 `current_step_status` are populated only when exactly one node is active, and are `null` for zero
 or multiple active nodes. `total_steps` is `null`; observed lifecycle events do not define the
 workflow's total node count. This state describes node lifecycle, not process-owner liveness.
+
+Each run also includes `item_key`, the key of the item the run is on exactly as recorded, or
+`null` for a run on none, and `item_title`, what that item is called, or `null` when nothing
+has titled it (`archon workflow title` sets it). The key is opaque: nothing derives a title or
+a link from it, and the title is served as it was recorded. A `workflow:` child run records no
+item of its own, so both fields are `null` on it even though it works on its root run's item;
+read them from the root run.
+
+A running or paused run carries `progress`; it is `null` for any other run, for the `runs` of
+`GET /api/runs/attention`, and for a run whose node records could not be read. `progress.steps`
+lists one entry per top-level node of the run's recorded graph, in authored order, with its
+state, once it has started its start time, and its duration once it has ended. A started step
+also carries the `provider`, `model`, `tier` and `effort` its latest start recorded, each only
+when recorded: the configuration the run resolved then, not the current one. A `bash:`,
+`script:` or `workflow:` step runs no model and carries none, and an agent step left to its
+provider's default model carries no `model`. A started `bash:` or `script:` step carries
+`command: true`; no other step does. `model` is the requested model, not the id the
+provider reports back. `progress.last_observed_at` is the later of the run's heartbeat
+(`last_activity_at`) and the time of its newest event. Only an agent node and a `loop:` node
+record events while they run. Every other kind records nothing until it ends: a `bash:` or
+`script:` node, a `workflow:` node waiting on its child run, an `approval:` gate, a `wait:`
+node, a `cancel:` node, an `include:` node with `fan_out:`, and a `loop_group:` container.
+`progress.silent_by_design` is `true` while the run has running nodes and all of them, nested
+ones included, are of those kinds. The Console does not raise its quiet warning for such a run
+because the engine cannot observe these steps, not because the run is healthy: a hung command
+looks the same as a long one. `progress.last_message` is the agent message chunk the run
+stored last, with its node and time; it is usually a whole reply block, and the tail of one when the provider flushed the
+block early. Its text is cut to 500 characters and marked `truncated` when longer.
+`progress.branch` is the branch of the run's worktree or container environment and
+`progress.base_branch` the base branch the run was dispatched with; each is `null` when the
+run recorded none.
 
 Process-owner liveness is `owner_observation`, which dashboard runs and the run in
 `GET /api/workflows/runs/{runId}` carry. The server observes it per request, by the rule
@@ -657,6 +726,46 @@ source, `names` and `cards`) and the declarations that could not be read or did 
 validate as `errors[]`. With `codebaseId`, the codebase's project packs are included and its
 config decides whether bundled packs are; an unknown `codebaseId` returns **404**.
 See the [metrics guide](/guides/metrics/).
+
+---
+
+## Forge
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/forge/subjects` | What the project's forge says of some issues and of the changes runs delivered, as `ForgeSubjects` |
+
+`GET /api/forge/subjects?codebaseId=` asks the forge of the project's registered remote through
+Archon's forge seam, so the browser never calls it:
+
+- `issue=` (repeatable): an issue number. Each answers `{ number, title, state, url, pending }`;
+  the fields are null while the forge has not answered or could not.
+- `changeRun=` and `changeUrl=` (repeatable, paired by position): a run and the change URL it
+  delivered. `branchRun=` (repeatable): a run that delivered a change but named no URL; the
+  pull request is searched on the branches its item's runs recorded, newest first. Each answers
+  `{ run, url, merged, mergedAt, number }`. A change its item recorded as merged (a land run,
+  or `archon workflow merged`) is merged at the recorded time without asking the forge whether;
+  the record answers a `changeUrl` only when its `change` is that URL exactly, so a merge
+  recorded by hand as `#12` is asked of the forge like an unrecorded one.
+  Otherwise the forge's `pr.view` answers: a `changeUrl` by number, for the pull request the
+  run's forge operations recorded or else the one the forge resolves the URL to; a `branchRun`
+  by head on the item's run branches. Either is looked up only in the repository the project's
+  registered remote resolves to: a `changeUrl` of another repository answers `merged: "unknown"`
+  with a `reason`, and the forge is never asked about it (resolving the URL uses no credential).
+  A `reason` is set on any `unknown` answer. A `changeRun` or `branchRun` from another project
+  than `codebaseId`, or a `branchRun` whose item recorded no branch and no merge, has no change
+  and no entry.
+
+Answers are cached on the server, at most 5000 issues and 5000 changes, the oldest answer dropped
+first, in memory and in a file under its home so a restarted server keeps them; a change URL's
+answer is kept per project remote: a change that has not merged for 60 seconds, a merge for good, an issue for 6 hours,
+a stale answer served while it refreshes. A first lookup still running after 4 seconds answers
+`merged: "pending"` (a change) or `pending: true` (an issue) for that read only, so read again
+shortly; a lookup that failed answers `unknown` (a change, cached 60 seconds) or null fields (an
+issue, cached 10 minutes); the file keeps them with their time, so a restarted server shows them
+at once and asks again in the background. A `changeRun` without its `changeUrl`, or a
+number that is not a positive whole number, returns **400**; an unknown `codebaseId` returns
+**404**.
 
 ---
 

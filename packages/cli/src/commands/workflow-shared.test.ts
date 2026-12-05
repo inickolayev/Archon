@@ -80,6 +80,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       adopted_from_run_id: null,
       output_root: null,
       checkout_baseline: null,
+      files_retired_at: null,
       item_id: null,
     };
     try {
@@ -331,11 +332,10 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
     expect(parsed.error).toContain('matches more than one run');
   });
 
-  it('passes the id through unchanged when cwd is not a registered project', async () => {
+  it('refuses a prefix from a cwd in no registered project, naming the full id', async () => {
     const workflowDb = await import('@archon/core/db/workflows');
     const codebaseDb = await import('@archon/core/db/codebases');
     (codebaseDb.findCodebaseByDefaultCwd as ReturnType<typeof mock>).mockResolvedValueOnce(null);
-    (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce(null);
 
     const code = await workflowGetCommand(
       createTestWorkflowHost(),
@@ -346,7 +346,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
     );
 
     expect(workflowDb.findWorkflowRunsByIdPrefix).not.toHaveBeenCalled();
-    expect(workflowDb.getWorkflowRun).toHaveBeenCalledWith('deadbeef');
+    expect(workflowDb.getWorkflowRun).not.toHaveBeenCalled();
     expect(code).toBe(1);
   });
 

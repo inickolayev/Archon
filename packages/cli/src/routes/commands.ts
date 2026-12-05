@@ -6,8 +6,8 @@
 import { resolve } from 'path';
 import { BUNDLED_VERSION, getPluginsPath } from '@archon/paths';
 import { attachmentUsage, isAttachmentVerb, publicAttachmentEntries } from '../attachment-commands';
-import { type CliRouteContext, fail, printUsageFor } from './context';
-import { loadRoute, usesDatabaseStore } from './route-loader';
+import { type CliRouteContext, fail, isPathDirectory, printUsageFor } from './context';
+import { loadRoute, markDatabaseRouteLoaded, usesDatabaseStore } from './route-loader';
 
 export async function runScript({
   subcommand,
@@ -98,16 +98,20 @@ export async function runPack({
   cwd,
   json,
 }: CliRouteContext): Promise<number> {
-  // The graph resolves each run-ended file's project from the codebase records.
-  const { packCommand } = await loadRoute(() => import('../commands/pack'), {
-    database: subcommand === 'graph' && (await usesDatabaseStore()),
-  });
   const text = (name: string): string | undefined => {
     const value = values[name];
     return typeof value === 'string' ? value : undefined;
   };
+  // The graph resolves each run-ended file's project from the codebase records, and
+  // bindings without --run-as read the CLI user's record.
+  const readsDatabase =
+    subcommand === 'graph' || (subcommand === 'bindings' && text('run-as') === undefined);
+  const { packCommand } = await loadRoute(() => import('../commands/pack'), {
+    database: readsDatabase && (await usesDatabaseStore()),
+  });
   await packCommand(subcommand, positionals.slice(2), {
-    cwd,
+    // Omitted, `pack bindings` chooses the checkout of --repo around the current directory.
+    cwd: text('cwd') === undefined ? undefined : cwd,
     repo: text('repo'),
     host: text('host'),
     runAs: text('run-as'),
@@ -115,6 +119,7 @@ export async function runPack({
     config: text('config'),
     workflowSource: text('workflow-source'),
     only: text('only'),
+    labellers: text('labellers'),
     force: values.force === true,
     json,
   });
@@ -130,9 +135,8 @@ export async function runState({
   const database = await usesDatabaseStore();
   const { stateCommand } = await loadRoute(() => import('../commands/state'), { database });
   const { createCliWorkflowHost } = await import('../utils/workflow-host');
-  const storeKind = database
-    ? (await import('@archon/core/db/connection')).getDatabaseType()
-    : 'files';
+  const { loadOpenedStoreKind } = await import('@archon/core/config/store-selection');
+  const storeKind = await loadOpenedStoreKind();
   return await stateCommand(
     await createCliWorkflowHost(),
     subcommand,
@@ -152,6 +156,35 @@ export async function runState({
     },
     { storeKind }
   );
+}
+
+export async function runHome({ subcommand, positionals, json }: CliRouteContext): Promise<number> {
+  if (subcommand !== 'status' || positionals[2] !== undefined)
+    return await fail(json, 'Usage: archon home status [--json]');
+  const { homeStatusCommand } = await loadRoute(() => import('../commands/home-status'), {
+    providers: false,
+  });
+  // Not createCliWorkflowHost: opening the store as hosts do creates, migrates or recovers it.
+  const [{ openStoreForInspection }, { DatabaseSchemaNotCurrentError }] = await Promise.all([
+    import('@archon/core/services/cleanup/store-inspection'),
+    import('@archon/core/db/adapters/read-only'),
+  ]);
+  // Closes the read-only connection when the command ends.
+  markDatabaseRouteLoaded();
+  let inspection;
+  try {
+    inspection = await openStoreForInspection();
+  } catch (error) {
+    if (error instanceof DatabaseSchemaNotCurrentError)
+      return await fail(json, `Error: ${error.message}`);
+    throw error;
+  }
+  if ('absent' in inspection)
+    return await fail(
+      json,
+      `Error: no store at ${inspection.absent}, so this home has recorded no runs yet. This command reads only and does not create one.`
+    );
+  return await homeStatusCommand(inspection, { json: json === true });
 }
 
 export async function runMetrics({ positionals, values }: CliRouteContext): Promise<number> {
@@ -213,27 +246,29 @@ export async function runTrigger({
   const { triggerCommand, spawnAdmitted } = await loadRoute(() => import('../commands/trigger'), {
     database: await usesDatabaseStore(),
   });
-  const { createCliWorkflowHost, cliOwnTriggerHost } = await import('../utils/workflow-host');
-  // A `trigger execute` process serves the host it runs for, so the run it ends admits
-  // that host's next start.
+  const { createCliWorkflowHost } = await import('../utils/workflow-host');
+  // A `trigger execute` process was handed its run by a drain of the host it runs for, so
+  // the run it ends admits that host's next start.
   const host = await createCliWorkflowHost(
     { forgeTrustedEnv },
-    cliOwnTriggerHost(
-      subcommand === 'execute' && typeof values.host === 'string' ? values.host : undefined
-    )
+    subcommand === 'execute' && typeof values.host === 'string' ? values.host : undefined
   );
   await triggerCommand(
     host,
     subcommand,
     positionals.slice(2),
     {
+      binding: typeof values.binding === 'string' ? values.binding : undefined,
       config: typeof values.config === 'string' ? values.config : undefined,
+      model: Array.isArray(values.model) ? (values.model as string[]) : undefined,
       host: typeof values.host === 'string' ? values.host : undefined,
       owner: typeof values.owner === 'string' ? values.owner : undefined,
       deliveryId: typeof values['delivery-id'] === 'string' ? values['delivery-id'] : undefined,
       inputs: typeof values.inputs === 'string' ? values.inputs : undefined,
+      input: Array.isArray(values.input) ? values.input : undefined,
       item: typeof values.item === 'string' ? values.item : undefined,
       noItem: values['no-item'] === true,
+      priority: values.priority === true,
       limit: typeof values.limit === 'string' ? values.limit : undefined,
       yes: values.yes === true,
     },
@@ -441,6 +476,8 @@ export async function runIsolation({
 export async function runValidate({
   subcommand,
   positionals,
+  values,
+  cwd,
   effectiveCwd,
   json,
   forgeTrustedEnv,
@@ -449,8 +486,22 @@ export async function runValidate({
     () => import('../commands/validate')
   );
   switch (subcommand) {
-    case 'workflows':
-      return await validateWorkflowsCommand(effectiveCwd, positionals[2], json, forgeTrustedEnv);
+    case 'workflows': {
+      // Resolved against the process cwd, not --cwd, as `workflow run` resolves it.
+      const flag = values['workflow-source'];
+      const source = typeof flag === 'string' ? resolve(flag) : undefined;
+      if (source !== undefined && !(await isPathDirectory(source))) {
+        return await fail(json, `Error: --workflow-source is not a directory: ${source}`);
+      }
+      return await validateWorkflowsCommand(
+        effectiveCwd,
+        positionals[2],
+        json,
+        forgeTrustedEnv,
+        cwd,
+        source
+      );
+    }
 
     case 'commands':
       return await validateCommandsCommand(effectiveCwd, positionals[2], json);
@@ -633,6 +684,7 @@ export async function runTelemetry({ subcommand, json }: CliRouteContext): Promi
 export async function runSkill({
   subcommand,
   positionals,
+  values,
   cwd,
   json,
 }: CliRouteContext): Promise<number> {
@@ -654,9 +706,14 @@ export async function runSkill({
   }
   const targetArg = positionals[2];
   const targetPath = targetArg ? resolve(targetArg) : cwd;
-  const { skillInstallCommand } = await loadRoute(() => import('../commands/skill'), {
-    providers: false,
-  });
+  const { packSkillInstallCommand, skillInstallCommand } = await loadRoute(
+    () => import('../commands/skill'),
+    { providers: false }
+  );
+  if (typeof values.pack === 'string') {
+    // The trusted plugins directory, as `archon plugin` uses, so repo env cannot redirect it.
+    return await packSkillInstallCommand(values.pack, targetPath, getPluginsPath());
+  }
   return await skillInstallCommand(targetPath);
 }
 

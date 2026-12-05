@@ -1,4 +1,5 @@
 // @archon-test-isolated
+// @archon-test-windows
 import { runProject } from '@archon/workflows/attention-queue';
 import { watchAttentionQueue } from '@archon/workflows/attention-watch';
 import {
@@ -18,6 +19,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { trackTempRoots } from '@archon/paths/test-utils';
+import type { IsolationEnvironmentRow } from '@archon/isolation/types';
 import { providerRegistry } from '@archon/providers';
 import { registerBuiltinProviders } from '@archon/providers/in-process';
 import { loadConfig } from '@archon/core/config/config-loader';
@@ -45,8 +47,8 @@ import {
   createInMemoryWorkflowStore,
   createInMemoryWorkflowHostStore,
 } from '../test-support/workflow-store';
-import { registerFolder } from '@archon/core/handlers/clone';
-import { triggerCommand } from './trigger';
+import { registerFolder, registerRepository } from '@archon/core/handlers/clone';
+import { drainHost, triggerCommand } from './trigger';
 import { workflowGetCommand } from './workflow-query';
 import { createFileWorkflowHost } from '@archon/core/workflows/file-host';
 
@@ -147,7 +149,9 @@ test('admission preserves FIFO, skips overlap, deduplicates receipts and fences 
   expect(await store.drainResourceStarts({ hostId: 'host', resource: 'one' })).toEqual([
     { status: 'admitted', requestId: second.run.id, runId: second.run.id },
   ]);
-  expect((await store.withdrawQueuedResourceStart(third.run.id))?.run.id).toBe(third.run.id);
+  expect((await store.withdrawQueuedResourceStart(third.run.id))?.launch?.run.id).toBe(
+    third.run.id
+  );
   expect(await store.withdrawQueuedResourceStart(third.run.id)).toBeNull();
   expect(await store.withdrawQueuedResourceStart(second.run.id)).toBeNull();
   const binding: ResourceStartBindingIntent = {
@@ -559,7 +563,7 @@ test('receipt preparation and real engine execution use supplied ports without S
         schedule: { intervalSeconds: 60, runAtLoad: false },
       })
     );
-    await triggerCommand(host, 'fire', [], { config: configPath }, { env: NO_RUN });
+    await triggerCommand(host, 'fire', [], { binding: configPath }, { env: NO_RUN });
     expect(await readFile(join(project, 'count'), 'utf8')).toBe('executed\nexecuted\nexecuted\n');
     expect(accesses).toBe(0);
   } finally {
@@ -660,6 +664,139 @@ test('a start cancelled before its starter holds the owner lock never prepares',
   }
 });
 
+function gitIn(cwd: string, ...args: string[]): string {
+  const result = Bun.spawnSync(['git', '-C', cwd, ...args]);
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+  return result.stdout.toString().trim();
+}
+
+test("a binding start reads the base branch with the checkout's uncommitted config on top, and runs on that commit", async () => {
+  const root = await realpath(tempRoots(await mkdtemp(join(tmpdir(), 'archon-trigger-base-'))));
+  const remote = join(root, 'remote.git');
+  const upstream = join(root, 'upstream');
+  const project = join(root, 'project');
+  Bun.spawnSync(['git', 'init', '-q', '--bare', '--initial-branch=dev', remote]);
+  Bun.spawnSync(['git', 'clone', '-q', remote, upstream]);
+  for (const repo of [upstream]) {
+    gitIn(repo, 'config', 'user.name', 'Test');
+    gitIn(repo, 'config', 'user.email', 'test@example.com');
+  }
+  const workflow = (marker: string) =>
+    `name: portable\ndescription: Base trigger\nnodes:\n  - id: result\n    bash: echo ${marker} > ran.txt\n`;
+  await mkdir(join(upstream, '.archon/workflows'), { recursive: true });
+  await writeFile(join(upstream, '.archon/workflows/portable.yaml'), workflow('old'));
+  await writeFile(join(upstream, '.archon/config.yaml'), 'worktree:\n  initSubmodules: false\n');
+  gitIn(upstream, 'add', '-A');
+  gitIn(upstream, 'commit', '-qm', 'old');
+  gitIn(upstream, 'push', '-q', 'origin', 'dev');
+  // Windows runners set core.autocrlf=true, which would check the workflow out with CRLF
+  // and break the byte comparison that proves the checkout was left alone.
+  Bun.spawnSync(['git', 'clone', '-q', '-c', 'core.autocrlf=false', remote, project]);
+  // Landed on the base, never pulled into the operator's checkout.
+  await writeFile(join(upstream, '.archon/workflows/portable.yaml'), workflow('new'));
+  gitIn(upstream, 'commit', '-qam', 'new');
+  gitIn(upstream, 'push', '-q', 'origin', 'dev');
+  const base = gitIn(upstream, 'rev-parse', 'HEAD');
+  // The operator's own uncommitted config edit.
+  const localConfig = 'worktree:\n  initSubmodules: false\n# local trial\n';
+  await writeFile(join(project, '.archon/config.yaml'), localConfig);
+  const checkoutHead = gitIn(project, 'rev-parse', 'HEAD');
+
+  const previousHome = process.env.ARCHON_HOME;
+  process.env.ARCHON_HOME = join(root, 'home');
+  registerBuiltinProviders();
+  setPlatformPolicies([]);
+  try {
+    const host = hostForTest();
+    // The worktree lane registers the checkout it cuts; the test store keeps it in memory.
+    const environments = new Map<string, IsolationEnvironmentRow>();
+    host.records.isolation.create = async params => {
+      const row = {
+        ...params,
+        id: randomUUID(),
+        status: 'active',
+        metadata: params.metadata ?? {},
+      } as unknown as IsolationEnvironmentRow;
+      environments.set(row.id, row);
+      return row;
+    };
+    host.records.isolation.getById = async envId => environments.get(envId) ?? null;
+    await registerRepository(host.records.codebases, project);
+    const user = await host.records.users.findOrCreateUserByPlatformIdentity('cli', 'operator');
+    if (!user) throw new Error('Expected test identity');
+    await host.deps.store.acceptStartReceipt(
+      acceptance(
+        {
+          bindingId: 'binding',
+          bindingRevision: null,
+          hostId: 'host',
+          runAsUserId: user.id,
+          resource: 'portable',
+          capacity: 1,
+          overlap: 'queue',
+          launch: {
+            cwd: project,
+            workflowName: 'portable',
+            inputs: {},
+            isolation: { kind: 'default' },
+          },
+        },
+        'base'
+      )
+    );
+    const admitted: string[] = [];
+    await drainResourceStartHost({
+      ...host,
+      hostId: 'host',
+      startAdmitted: async id => {
+        admitted.push(id);
+        return null;
+      },
+    });
+    const [id] = admitted;
+    const prepared = await host.deps.store.getResourceStartRequest(id);
+    expect(prepared?.launch.run.metadata.workflow_source).toMatchObject({
+      origin: project,
+      definitions: {
+        from: 'base',
+        remote: 'origin',
+        branch: 'dev',
+        commit: base,
+        checkout: project,
+        local_files: [{ path: '.archon/config.yaml', change: 'modified' }],
+      },
+    });
+
+    // Another change lands while the start waits: the run still cuts its worktree from the
+    // commit its definitions were read at, not from the newer base.
+    await writeFile(join(upstream, '.archon/workflows/portable.yaml'), workflow('newer'));
+    gitIn(upstream, 'commit', '-qam', 'newer');
+    gitIn(upstream, 'push', '-q', 'origin', 'dev');
+
+    const result = await startAdmittedResourceStart({
+      host,
+      hostId: 'host',
+      requestId: id,
+      createPlatform: () => new HeadlessPlatform(),
+    });
+    expect(result.success).toBe(true);
+    const worktree = (await host.deps.store.getWorkflowRun(id))?.working_path;
+    if (!worktree) throw new Error('Expected a worktree');
+    expect(await readFile(join(worktree, 'ran.txt'), 'utf8')).toBe('new\n');
+    expect(gitIn(worktree, 'rev-parse', 'HEAD')).toBe(base);
+    // The local edit is in the capture, never in the run's checkout.
+    expect(await readFile(join(worktree, '.archon/config.yaml'), 'utf8')).not.toContain('local');
+    expect(gitIn(project, 'rev-parse', 'HEAD')).toBe(checkoutHead);
+    expect(await readFile(join(project, '.archon/workflows/portable.yaml'), 'utf8')).toBe(
+      workflow('old')
+    );
+    expect(await readFile(join(project, '.archon/config.yaml'), 'utf8')).toBe(localConfig);
+  } finally {
+    if (previousHome === undefined) delete process.env.ARCHON_HOME;
+    else process.env.ARCHON_HOME = previousHome;
+  }
+});
+
 test('receipt inspection rejects invalid limits through the in-memory store', async () => {
   const store = hostForTest().deps.store;
   for (const limit of [NaN, 1.5, 0, 1001]) {
@@ -732,6 +869,85 @@ test('trigger list shows a refused binding with its forge refusal and omits the 
     ]);
   } finally {
     stdout.mockRestore();
+  }
+});
+
+test('trigger list names the run limit on a receipt whose queued start only the limit holds', async () => {
+  const host = hostForTest();
+  const accepted = acceptance(
+    {
+      bindingId: 'queued',
+      bindingRevision: null,
+      hostId: 'host',
+      runAsUserId: 'operator',
+      resource: 'portable',
+      capacity: 1,
+      overlap: 'queue',
+      launch: {
+        cwd: '/portable',
+        workflowName: 'portable',
+        inputs: {},
+        isolation: { kind: 'in-place' },
+      },
+    },
+    'limited'
+  );
+  await host.deps.store.acceptStartReceipt(accepted);
+  // The in-memory store keeps no run limit; stand in for one with a start queued under it,
+  // or admitted by a drain after the limit was read (`admittedSince`).
+  let admittedSince = false;
+  const read = host.deps.store.getStartReceipt.bind(host.deps.store);
+  host.deps.store.getStartReceipt = async id => {
+    const receipt = await read(id);
+    return (
+      receipt && {
+        ...receipt,
+        bindings: receipt.bindings.map(binding => ({
+          ...binding,
+          ...(admittedSince
+            ? {
+                requestStatus: 'admitted' as const,
+                disposition: {
+                  status: 'admitted' as const,
+                  requestId: 'queued-request',
+                  runId: 'queued-request',
+                },
+              }
+            : {
+                requestStatus: 'queued' as const,
+                disposition: {
+                  status: 'queued' as const,
+                  requestId: 'queued-request',
+                  blocker: { kind: 'run' as const, id: 'holder' },
+                },
+              }),
+        })),
+      }
+    );
+  };
+  for (const [waiting, admitted, listed] of [
+    [['queued-request'], false, { limit: 1, live: 1 }],
+    [['another-request'], false, null],
+    [['queued-request'], true, null],
+  ] as const) {
+    host.deps.store.getRunLimit = async () => ({ limit: 1, live: 1, waiting });
+    admittedSince = admitted;
+    const stdout = spyOn(process.stdout, 'write').mockImplementation(((
+      _chunk: unknown,
+      callback?: () => void
+    ) => {
+      callback?.();
+      return true;
+    }) as typeof process.stdout.write);
+    try {
+      await triggerCommand(host, 'list', [], {});
+      const [receipt] = JSON.parse(stdout.mock.calls.map(call => String(call[0])).join('')) as {
+        runLimit: unknown;
+      }[];
+      expect(receipt?.runLimit).toEqual(listed);
+    } finally {
+      stdout.mockRestore();
+    }
   }
 });
 
@@ -900,6 +1116,181 @@ const noDispatch = async (): Promise<null> => null;
 /** An environment with no calling node, whatever the shell running the tests exports. */
 const NO_RUN: NodeJS.ProcessEnv = {};
 
+type PrintedReceipt = {
+  id: string;
+  bindings: {
+    status: string;
+    ownerId: string | null;
+    requestStatus: string | null;
+    disposition: { status: string; requestId: string } | null;
+    /** `trigger inspect` rejoins the fire's choices onto the intent it reads back. */
+    intent?: { startOverrides?: unknown } | null;
+  }[];
+};
+
+/** Runs `fire` with stdout and stderr captured: the receipt it printed, and its stderr. */
+async function captureFire(
+  run: () => Promise<void>
+): Promise<{ printed: PrintedReceipt; stderr: string }> {
+  const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true);
+  const stdout = spyOn(process.stdout, 'write').mockImplementation(((
+    _chunk: unknown,
+    callback?: () => void
+  ) => {
+    callback?.();
+    return true;
+  }) as typeof process.stdout.write);
+  try {
+    await run();
+    const output = stdout.mock.calls
+      .map(call => String(call[0]))
+      .find(chunk => chunk.startsWith('{\n'));
+    if (!output) throw new Error('Expected printed receipt');
+    return {
+      printed: JSON.parse(output) as PrintedReceipt,
+      stderr: stderr.mock.calls.map(call => String(call[0])).join(''),
+    };
+  } finally {
+    stderr.mockRestore();
+    stdout.mockRestore();
+  }
+}
+
+test('fire reports the disposition of its binding when another process prepares it', async () => {
+  const { host, configPath, restore } = await fireFixture();
+  const store = host.deps.store;
+  const accept = store.acceptStartReceipt.bind(store);
+  const claim = store.claimStartBindingPreparation.bind(store);
+  const read = store.getStartReceipt.bind(store);
+  // Another process's drain claims the binding the moment it is accepted, and holds it
+  // until this fire has drained and gone back to read its receipt.
+  let claimed!: () => void;
+  const claimedByOther = new Promise<void>(resolve => (claimed = resolve));
+  let release!: () => void;
+  const released = new Promise<void>(resolve => (release = resolve));
+  let otherDrain: Promise<void> | undefined;
+  let readsAfterClaim = 0;
+  store.acceptStartReceipt = async input => {
+    const accepted = await accept(input);
+    otherDrain = drainHost(host, 'host', noDispatch);
+    await claimedByOther;
+    return accepted;
+  };
+  store.claimStartBindingPreparation = async input => {
+    const won = await claim(input);
+    if (won) {
+      claimed();
+      await released;
+    }
+    return won;
+  };
+  store.getStartReceipt = async id => {
+    // The first read is the fire's own before its drain; the second comes after it.
+    if (otherDrain && ++readsAfterClaim === 2) release();
+    return read(id);
+  };
+  try {
+    const { printed } = await captureFire(() =>
+      triggerCommand(
+        host,
+        'fire',
+        [],
+        { binding: configPath },
+        { dispatch: noDispatch, env: NO_RUN }
+      )
+    );
+    await otherDrain;
+    const [binding] = printed.bindings;
+    expect(binding?.status).toBe('complete');
+    expect(binding?.disposition?.requestId).toEqual(expect.any(String));
+    expect(binding?.disposition?.status).toBe(binding?.requestStatus ?? 'missing');
+  } finally {
+    release();
+    restore();
+  }
+});
+
+test('fire exits 0 naming the owner when another process holds preparation past the wait', async () => {
+  const { host, configPath, restore } = await fireFixture();
+  const store = host.deps.store;
+  const accept = store.acceptStartReceipt.bind(store);
+  store.acceptStartReceipt = async input => {
+    const accepted = await accept(input);
+    await store.claimStartBindingPreparation({
+      receiptId: accepted.receiptId,
+      bindingId: 'fired',
+      ownerId: 'stuck',
+    });
+    return accepted;
+  };
+  try {
+    const { printed, stderr } = await captureFire(() =>
+      triggerCommand(
+        host,
+        'fire',
+        [],
+        { binding: configPath },
+        {
+          dispatch: noDispatch,
+          env: NO_RUN,
+          preparationWait: { intervalMs: 5, timeoutMs: 50 },
+        }
+      )
+    );
+    expect(printed.bindings[0]).toMatchObject({ status: 'preparing', ownerId: 'stuck' });
+    expect(stderr).toContain(`recover-preparation ${printed.id} fired --owner stuck`);
+    expect((await store.getStartReceipt(printed.id))?.bindings[0]?.status).toBe('preparing');
+  } finally {
+    restore();
+  }
+});
+
+test("fire fails when another process's preparation of its binding fails", async () => {
+  const { host, configPath, restore } = await fireFixture();
+  const store = host.deps.store;
+  const accept = store.acceptStartReceipt.bind(store);
+  store.acceptStartReceipt = async input => {
+    const accepted = await accept(input);
+    const identity = { receiptId: accepted.receiptId, bindingId: 'fired', ownerId: 'other' };
+    await store.claimStartBindingPreparation(identity);
+    await store.failStartBindingPreparation({
+      ...identity,
+      retryable: false,
+      error: 'launch_preparation_failed',
+    });
+    return accepted;
+  };
+  try {
+    await expect(
+      triggerCommand(
+        host,
+        'fire',
+        [],
+        { binding: configPath },
+        { dispatch: noDispatch, env: NO_RUN }
+      )
+    ).rejects.toThrow('launch_preparation_failed');
+  } finally {
+    restore();
+  }
+});
+
+test('a replayed delivery whose preparation failed reports the stored receipt', async () => {
+  const { host, configPath, inputsPath, restore } = await fireFixture();
+  await writeFile(inputsPath, JSON.stringify({ order_id: 'from-the-event' }));
+  const options = { binding: configPath, inputs: inputsPath, deliveryId: 'refused-once' };
+  const deps = { dispatch: noDispatch, env: NO_RUN };
+  try {
+    await expect(triggerCommand(host, 'fire', [], options, deps)).rejects.toThrow(
+      'declares no inputs'
+    );
+    const { printed } = await captureFire(() => triggerCommand(host, 'fire', [], options, deps));
+    expect(printed.bindings[0]).toMatchObject({ status: 'rejected', disposition: null });
+  } finally {
+    restore();
+  }
+});
+
 test('fire reports why preparation refused while the receipt keeps only the stage', async () => {
   const { host, configPath, inputsPath, restore } = await fireFixture();
   await writeFile(inputsPath, JSON.stringify({ order_id: 'from-the-event' }));
@@ -908,7 +1299,7 @@ test('fire reports why preparation refused while the receipt keeps only the stag
       host,
       'fire',
       [],
-      { config: configPath, inputs: inputsPath },
+      { binding: configPath, inputs: inputsPath },
       { dispatch: noDispatch, env: NO_RUN }
     ).then(
       () => undefined,
@@ -940,7 +1331,7 @@ test('fire redacts credential values from the refusal it prints', async () => {
       host,
       'fire',
       [],
-      { config: configPath, inputs: inputsPath },
+      { binding: configPath, inputs: inputsPath },
       { dispatch: noDispatch, env: NO_RUN }
     ).then(
       () => undefined,
@@ -993,7 +1384,7 @@ test("fire does not blame its receipt for another binding's preparation failure"
       host,
       'fire',
       [],
-      { config: configPath },
+      { binding: configPath },
       { dispatch: noDispatch, env: NO_RUN }
     );
     const written = stderr.mock.calls.map(call => String(call[0])).join('');
@@ -1038,7 +1429,7 @@ test.each([true, false])(
         host,
         'fire',
         [],
-        { config: configPath },
+        { binding: configPath },
         { dispatch: noDispatch, env: NO_RUN }
       );
       const [older] = await store.listStartReceipts(10);
@@ -1067,7 +1458,7 @@ test.each([true, false])(
         host,
         'fire',
         [],
-        { config: configPath },
+        { binding: configPath },
         {
           dispatch: async requestId => {
             started.push(requestId);
@@ -1173,7 +1564,7 @@ test('keyed replays fail for every receipt queued on a resource whose drain fail
         host,
         'fire',
         [],
-        { config: configPath, deliveryId },
+        { binding: configPath, deliveryId },
         { dispatch: noDispatch, env: NO_RUN }
       );
     const queued = await store.listQueuedResourceStartsForHost('host');
@@ -1197,7 +1588,7 @@ test('keyed replays fail for every receipt queued on a resource whose drain fail
           host,
           'fire',
           [],
-          { config: configPath, deliveryId },
+          { binding: configPath, deliveryId },
           { dispatch: noDispatch, env: NO_RUN }
         )
       ).rejects.toThrow("Resource 'portable' drain failed");
@@ -1397,7 +1788,6 @@ test('a triggered run pauses at a gate and an attention wait and continues after
         cwd: project,
         userMessage: '',
       });
-      if (!admission.accepted) throw new Error('The answered run was not resumed');
       await admission.settled;
     };
 
@@ -1415,6 +1805,73 @@ test('a triggered run pauses at a gate and an attention wait and continues after
     else process.env.ARCHON_HOME = previousHome;
   }
 });
+
+test("a fire's config and models are stored with the receipt, and the start it executes runs on them", async () => {
+  // The file store keeps the whole host: a run config layer is sealed and unsealed there.
+  const { host, project, configPath, restore } = await fireFixture(true);
+  // The node the start runs proves which config layer reached it.
+  await writeFile(
+    join(project, '.archon/workflows/portable.yaml'),
+    'name: portable\ndescription: Portable trigger\nworktree:\n  enabled: false\nnodes:\n  - id: result\n    bash: printf %s "$CONFIG_PROOF" > proof\n'
+  );
+  await writeFile(join(project, '.archon/config.yaml'), 'assistant: codex\n');
+  const layer = join(project, '..', 'one-off.yaml');
+  await writeFile(layer, 'env:\n  CONFIG_PROOF: one-off\n');
+  try {
+    // Recorded, not executed: the request is read back before anything runs.
+    await triggerCommand(
+      host,
+      'fire',
+      [],
+      { binding: configPath, config: layer, model: ['@reviewer=codex/gpt-5.5'] },
+      { dispatch: noDispatch }
+    );
+    const [receipt] = await host.deps.store.listStartReceipts(10);
+    const stored = await host.deps.store.getStartReceipt(receipt.id);
+    expect(stored?.bindings[0]?.intent?.startOverrides).toEqual({
+      config: { path: layer },
+      models: { aliases: { '@reviewer': 'codex/gpt-5.5' } },
+    });
+    const disposition = stored?.bindings[0]?.disposition;
+    if (disposition?.status !== 'admitted') throw new Error('Expected the start to be admitted');
+    expect(await stat(join(project, 'proof')).catch(() => null)).toBeNull();
+
+    await triggerCommand(host, 'execute', [disposition.requestId], { host: 'host' });
+    const deadline = Date.now() + 30_000;
+    while (
+      (await host.deps.store.getWorkflowRun(disposition.runId))?.status !== 'completed' &&
+      Date.now() < deadline
+    )
+      await new Promise(resolve => setTimeout(resolve, 20));
+    expect((await host.deps.store.getWorkflowRun(disposition.runId))?.status).toBe('completed');
+    expect(await readFile(join(project, 'proof'), 'utf8')).toBe('one-off');
+
+    // `trigger inspect` shows them, as the CLI reference promises: the operator reads a
+    // start's config and models here rather than in the binding file the fire left alone.
+    const stdout = spyOn(process.stdout, 'write').mockImplementation(((
+      _chunk: unknown,
+      callback?: () => void
+    ) => {
+      callback?.();
+      return true;
+    }) as typeof process.stdout.write);
+    try {
+      await triggerCommand(host, 'inspect', [receipt.id], {});
+      // Read before `mockRestore`, which clears the recorded calls with the mock.
+      const inspected = JSON.parse(
+        stdout.mock.calls.map(call => String(call[0])).join('')
+      ) as PrintedReceipt;
+      expect(inspected.bindings[0]?.intent?.startOverrides).toEqual({
+        config: { path: layer },
+        models: { aliases: { '@reviewer': 'codex/gpt-5.5' } },
+      });
+    } finally {
+      stdout.mockRestore();
+    }
+  } finally {
+    restore();
+  }
+}, 60_000);
 
 test('a fire from inside a run records that run, and the started run and its request show it', async () => {
   const { host, configPath, restore } = await fireFixture();
@@ -1442,7 +1899,7 @@ test('a fire from inside a run records that run, and the started run and its req
         host,
         'fire',
         [],
-        { config: configPath },
+        { binding: configPath },
         { dispatch: noDispatch, env: node(randomUUID()) }
       )
     ).rejects.toThrow('does not know WORKFLOW_ID');
@@ -1452,7 +1909,7 @@ test('a fire from inside a run records that run, and the started run and its req
       host,
       'fire',
       [],
-      { config: configPath },
+      { binding: configPath },
       { dispatch: noDispatch, env: node(requester.id) }
     );
     const [receipt] = await host.deps.store.listStartReceipts(10);
@@ -1534,7 +1991,7 @@ test('a skipped hand-off from an ended run appears in the notice window and watc
       host,
       'fire',
       [],
-      { config: configPath, deliveryId: 'handoff' },
+      { binding: configPath, deliveryId: 'handoff' },
       {
         dispatch: noDispatch,
         env: {
@@ -1637,7 +2094,7 @@ test('a hand-off at the notice limit is skipped and remains inspectable', async 
       host,
       'fire',
       [],
-      { config: configPath, deliveryId: 'limited-handoff' },
+      { binding: configPath, deliveryId: 'limited-handoff' },
       {
         dispatch: noDispatch,
         env: {
@@ -1700,7 +2157,7 @@ test('launch diagnostics retain all lines in both inspect forms and workflow get
       host,
       'fire',
       [],
-      { config: configPath },
+      { binding: configPath },
       { dispatch: noDispatch, env: NO_RUN }
     );
     const [receipt] = await host.deps.store.listStartReceipts();

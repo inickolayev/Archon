@@ -90,7 +90,7 @@ const ROOT_SCRIPTS = 'scripts/';
 /** The files the workspace shards' CI step runs before any package test. */
 const WORKSPACE_RUNNER_ENTRY_POINTS = ['scripts/validate.ts', 'scripts/repo-tests.ts'];
 
-function trackedFiles(repo: string, ...paths: string[]): string[] {
+export function trackedFiles(repo: string, ...paths: string[]): string[] {
   const result = Bun.spawnSync(['git', 'ls-files', '-z', '--', ...paths], {
     cwd: repo,
     stdout: 'pipe',
@@ -236,13 +236,18 @@ const PACK_INPUTS = [
 ];
 
 /** The root `scripts/` files that run the pack shard and the fixtures: the runner and its imports. */
-export function packRunnerInputs(
+export const packRunnerInputs = (repo: string, extra: Iterable<string> = []): Set<string> =>
+  rootScriptImports(repo, WORKSPACE_RUNNER_ENTRY_POINTS, extra);
+
+/** `roots` (root scripts) plus every root script they reach through relative static imports. */
+export function rootScriptImports(
   repo: string,
+  roots: Iterable<string>,
   extraCandidates: Iterable<string> = []
 ): Set<string> {
   const tracked = trackedFiles(repo, 'scripts');
   const candidates = rootScriptCandidates(tracked, extraCandidates);
-  return withStaticImports(repo, tracked, candidates, WORKSPACE_RUNNER_ENTRY_POINTS);
+  return withStaticImports(repo, tracked, candidates, roots);
 }
 
 /**
@@ -262,10 +267,10 @@ export function shouldRunPackTests(
 
 /**
  * A pull request runs the Linux jobs its change can affect. The other platforms and the builds
- * (`PUSH_ONLY_MODES`) wait for the push to `dev` or `main`, which runs every job (the whole
- * Windows suite only on `main`; `WINDOWS_FULL_SUITE_REF`). These paths are
- * the exception: a pull request that changes one runs every job, as a push does, because the
- * change can break any job on any platform and nothing narrower is safe to assume.
+ * (`PUSH_ONLY_MODES`) wait for the push to `dev` or `main`, which runs every job (some only on
+ * `main`; `MAIN_PUSH_ONLY_MODES`). These paths are the exception: a pull request that changes
+ * one runs every job, as a push does, because the change can break any job on any platform and
+ * nothing narrower is safe to assume.
  *   - `.github/workflows/`: changing the gate must run the gate.
  *   - The install and the root test configuration: the root manifest, the lockfile, `bunfig.toml`.
  *   - The scripts that make the decision and judge the result.
@@ -621,6 +626,7 @@ const MODES = {
   '--docker-build': 'docker-build',
   '--serve-binary': 'serve-binary',
   '--windows-full-suite': 'windows-full-suite',
+  '--scheduled-tests': 'scheduled-tests',
 } as const;
 export type Mode = 'suite' | (typeof MODES)[keyof typeof MODES];
 
@@ -629,16 +635,21 @@ const OPT_IN_MODES: ReadonlySet<Mode> = new Set([
   'pack-tests',
   'pack-fixtures',
   'windows-full-suite',
+  'scheduled-tests',
 ]);
 
 /**
- * The whole suite on Windows runs for a push to `main` only. A push to `dev` runs the Windows
- * set (`full-matrix`) instead: on a slow runner the whole suite failed mostly on timing, not on
- * Windows behaviour (#5926). `main` keeps it because a release has no Windows test run of its
- * own. A pull request runs it when its change runs every job, so its run can still prove the
- * push; a dispatch runs it when its `windows-full-suite` input asks.
+ * The modes a push runs only on `main`: the whole suite on Windows, and the scheduled-only test
+ * files (`// @archon-test-scheduled`) on Linux. A push to `dev` runs the Windows set
+ * (`full-matrix`) instead of the first, because on a slow runner the whole suite failed mostly on
+ * timing, not on Windows behaviour (#5926), and skips the second, which is too slow for every
+ * merge. `main` keeps both because a release has no scheduled run of its own. `dev` gets both
+ * once a day from the schedule (`scheduleDecision`). A pull request runs them when its change
+ * runs every job, so its run can still prove the push; a dispatch runs each when its input of
+ * the same name asks.
  */
-const WINDOWS_FULL_SUITE_REF = 'refs/heads/main';
+const MAIN_PUSH_ONLY_MODES: ReadonlySet<Mode> = new Set(['windows-full-suite', 'scheduled-tests']);
+const MAIN_REF = 'refs/heads/main';
 
 /**
  * A manual dispatch runs every job on every platform, and the opt-in checks only when their
@@ -652,6 +663,53 @@ export function dispatchDecision(mode: Mode, event: EventPayload): boolean {
   if (value === true || value === 'true') return true;
   if (value === undefined || value === false || value === 'false') return false;
   throw new Error(`The dispatch input ${mode} is ${JSON.stringify(value)}, not a boolean`);
+}
+
+/** What a schedule can turn on: the `main`-only push modes, and the pack checks a job gates on. */
+const SCHEDULED_MODES = new Set<Mode>([...MAIN_PUSH_ONLY_MODES, 'pack-tests', 'pack-fixtures']);
+
+export type ScheduleCoverage = { covered: boolean; why: string };
+
+/**
+ * Whether a completed scheduled run of `test.yml` at `head`, the `dev` commit this scheduled run
+ * checked out, concluded `success` or `failure`. A failure counts: the issue its run filed tracks
+ * it, and rerunning an unchanged `dev` would only repeat it. A `cancelled` run does not, so the
+ * next day tries again. This run is still in progress, so `status=completed` leaves it out. An
+ * unreadable answer is "not covered": an extra run costs minutes, a wrong skip hides a break.
+ */
+export async function coverageFromScheduledRuns(
+  head: string,
+  get: GitHubGet
+): Promise<ScheduleCoverage> {
+  const query = `actions/workflows/${TEST_WORKFLOW}/runs?event=schedule&head_sha=${head}&status=completed`;
+  try {
+    const runs = list(field(await get(query), 'workflow_runs', 'the run list'), 'workflow_runs');
+    const run = runs.find(candidate =>
+      ['success', 'failure'].includes(String(field(candidate, 'conclusion', 'a run')))
+    );
+    if (run === undefined)
+      return { covered: false, why: `no completed scheduled run covered ${head}` };
+    const url = text(field(run, 'html_url', 'a run'), 'html_url');
+    return { covered: true, why: `scheduled run ${url} already covered ${head}` };
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error);
+    return { covered: false, why: `could not check scheduled runs: ${cause}` };
+  }
+}
+
+/** A scheduled run's decision: the scheduled modes when `dev` moved since one covered it. */
+export function scheduleDecision(mode: Mode, coverage: ScheduleCoverage): boolean {
+  return SCHEDULED_MODES.has(mode) && !coverage.covered;
+}
+
+/** A schedule reads its `dev` commit from `GITHUB_SHA`; only the scheduled modes ask the API. */
+async function scheduledRun(mode: Mode): Promise<boolean> {
+  if (!SCHEDULED_MODES.has(mode)) return false;
+  const head = process.env.GITHUB_SHA;
+  if (!head) throw new Error('GITHUB_SHA must be set for a scheduled run');
+  const coverage = await coverageFromScheduledRuns(head, githubApi());
+  console.error(`Schedule: ${coverage.why}.`);
+  return scheduleDecision(mode, coverage);
 }
 
 function readMode(args: readonly string[]): Mode {
@@ -678,6 +736,7 @@ const PREDICATES: Record<Mode, (files: Iterable<string>) => boolean> = {
   'docker-build': files => shouldRunPushOnlyJob('docker-build', files),
   'serve-binary': files => shouldRunPushOnlyJob('serve-binary', files),
   'windows-full-suite': () => false,
+  'scheduled-tests': () => false,
 };
 
 function packPredicate(files: Iterable<string>): boolean {
@@ -709,11 +768,11 @@ async function main(): Promise<void> {
     console.log(dispatchDecision(mode, event));
     return;
   }
-  if (
-    eventName === 'push' &&
-    mode === 'windows-full-suite' &&
-    event.ref !== WINDOWS_FULL_SUITE_REF
-  ) {
+  if (eventName === 'schedule') {
+    console.log(await scheduledRun(mode));
+    return;
+  }
+  if (eventName === 'push' && MAIN_PUSH_ONLY_MODES.has(mode) && event.ref !== MAIN_REF) {
     console.log(false);
     return;
   }

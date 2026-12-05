@@ -23,7 +23,10 @@ import { createMockLogger } from '../../test/mocks/logger';
 import type { Codebase, Conversation, Session, WorkflowRequest } from '../../types';
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import type { DashboardWorkflowRun } from '../../schemas/workflow-run';
-import type { CleanupOperationResult } from '../../services/cleanup/merged-sweep';
+import type {
+  CleanupOperationResult,
+  MergedCleanupOutcome,
+} from '../../services/cleanup/merged-sweep';
 import {
   WorktreeUncommittedChangesError,
   worktreeRegistrationMetadata,
@@ -126,6 +129,7 @@ export function makeWorkflowRun(overrides: Partial<WorkflowRun> = {}): WorkflowR
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
     item_id: null,
     ...overrides,
   };
@@ -180,6 +184,8 @@ export function makeDashboardRun(
   return {
     ...makeWorkflowRun(),
     codebase_name: 'Archon',
+    item_key: null,
+    item_title: null,
     platform_type: 'cli',
     worker_platform_id: null,
     parent_platform_id: null,
@@ -352,6 +358,8 @@ mock.module('../../db/workflows', () => ({
 }));
 
 mock.module('../../db/workflow-events', () => ({
+  listLatestEventTimes: mock(async () => new Map()),
+  listLatestAgentMessages: mock(async () => new Map()),
   listWorkflowEvents: mock<typeof WorkflowEventDb.listWorkflowEvents>(async () => []),
   createWorkflowEvent: mockCreateWorkflowEvent,
 }));
@@ -429,12 +437,20 @@ export const mockIsolationDestroy = mock(
     })
 );
 
-const { generatedTaskBranch, VerificationImageInventoryError, VERIFICATION_IMAGE_RUN_LABEL } =
-  await import('@archon/isolation');
+const {
+  generatedTaskBranch,
+  validateWorktreeConfig,
+  VerificationImageInventoryError,
+  VERIFICATION_IMAGE_RUN_LABEL,
+} = await import('@archon/isolation');
 mock.module('@archon/isolation', () => ({
   checkWorktreeStartable: mock(async () => undefined),
   readWorktreeBaseBranch: () => undefined,
   generatedTaskBranch,
+  validateWorktreeConfig,
+  resolveWorktreeBase: mock(async () => {
+    throw new Error('resolveWorktreeBase is not mocked here');
+  }),
   refuseUnappliedStartPoint: mock(async () => undefined),
   getPrsForCommit: mock<typeof import('@archon/isolation').getPrsForCommit>(async () => ({
     state: 'NONE',
@@ -472,7 +488,9 @@ export const emptyCleanup = (): CleanupOperationResult => ({
   releasedFailedRuns: [],
   warnings: [],
 });
-export const mockCleanupMergedWorktrees = mock(() => Promise.resolve(emptyCleanup()));
+export const mockCleanupMergedWorktrees = mock(
+  (): Promise<MergedCleanupOutcome> => Promise.resolve({ kind: 'swept', result: emptyCleanup() })
+);
 export const mockCleanupStaleWorktrees = mock(() => Promise.resolve(emptyCleanup()));
 // Capture the real class before mock.module replaces the module, so the mock
 // re-exports it rather than a hand-declared copy that could drift.
@@ -529,7 +547,6 @@ mock.module('../../services/cleanup/containers', () => ({
 }));
 mock.module('../../services/cleanup/merged-sweep', () => ({
   cleanupMergedWorktrees: mockCleanupMergedWorktrees,
-  cleanupToMakeRoom: mock(),
   recordCleanupRemoval: mock(),
 }));
 

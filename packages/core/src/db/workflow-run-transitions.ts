@@ -14,6 +14,7 @@ import {
 import type { IWorkflowStore } from '@archon/workflows/store';
 import { WORKTREE_REMOVAL_OWNER } from '@archon/isolation/types';
 import {
+  claimedFailureStatuses,
   sourceReleaseMetadata,
   DETACHED_LAUNCH_METADATA_KEY,
   EXECUTION_CLAIM_METADATA_KEY,
@@ -21,6 +22,8 @@ import {
   sourceReleasedEvent,
   operatorPauseRequestWrite,
   operatorPauseWrite,
+  PendingClaimRefusedError,
+  RunLimitError,
   type FanOutCancelReason,
   type OperatorPauseRequest,
   type SourceReleaseWrite,
@@ -28,6 +31,7 @@ import {
 } from '@archon/workflows/store';
 import { RUN_AI_CONFIGURATION_METADATA_KEY } from '@archon/workflows/schemas/run-ai-configuration';
 import { PAUSE_CAUSE_METADATA_KEY } from '@archon/workflows/schemas/pause-cause';
+import { CHANGE_SIZE_METADATA_KEY } from '@archon/workflows/schemas/change-size';
 import type { SourceReceiptAcceptance } from '@archon/workflows/schemas/resource-start';
 import {
   CANCELLATION_NOOP_WORKFLOW_STATUSES,
@@ -43,7 +47,12 @@ import type { NodeFailureKind } from '@archon/workflows/schemas/node-execution';
 import type { IDatabase } from './adapters/types';
 import { getDatabase, getDialect } from './connection';
 import { lockConversationOwnership } from './conversation-ownership';
-import { heldItemRefusal, installHoldRefusal, type TransactionQuery } from './resource-slots';
+import {
+  heldItemRefusal,
+  installHoldRefusal,
+  runLimitRefusal,
+  type TransactionQuery,
+} from './resource-slots';
 import { continuedItem, ensureItem } from './items';
 import { insertWorkflowEvent } from './workflow-events';
 import { assertPublicConversation, ensureWorkflowOriginAnchor } from './workflow-origin-anchor';
@@ -56,9 +65,10 @@ import {
 } from './workflow-terminal-event';
 import { reportRunTerminal } from './workflow-terminal-telemetry';
 import { insertStartReceipt } from './start-receipt-writes';
+import { recordStartLimitReset } from './start-limits';
 import { insertLinkedStarts } from './linked-starts';
-import { openItemAsksForCompletedRun } from './item-asks';
-import { openItemWaitsForCompletedRun } from './item-waits';
+import { recordCompletedItemFacts } from './completed-item-facts';
+import { recordRefusedHandoffStops } from './item-stops';
 
 export type WorkflowRunInsert = Parameters<IWorkflowStore['createWorkflowRun']>[0];
 
@@ -93,6 +103,14 @@ export async function insertWorkflowRun(
         : data.adopted_from_run_id !== undefined
           ? await continuedItem(query, data.codebase_id, data.adopted_from_run_id)
           : null;
+    // A child belongs to its root's item: a `workflow:` child records none, and a run with
+    // its own item is a top-level start. Recording one beside a parent would make the child
+    // read under its root while its own item's end never hides it (#6451).
+    if (data.parent_run_id !== undefined && itemId !== null) {
+      throw new Error(
+        "A run cannot have both a parent run and an item of its own: a child run belongs to its root run's item"
+      );
+    }
     const row = await insertRunRow(
       query,
       data,
@@ -150,13 +168,13 @@ async function insertRunRow(
   origin: WorkflowRunOrigin,
   itemId: string | null
 ): Promise<WorkflowRunRow> {
+  // The run id is a UUID wherever it is read: resource admission validates it as one
+  // (`preparedRunShape`), and every caller-side handle — `workflow get`, `resume`,
+  // `--item` — is that value. A caller may reserve it (`prepareWorkflowSource`); otherwise
+  // the store generates it here rather than leaving the table's legacy hex default in
+  // place, which would produce a run no admission accepts.
   const result = await query<WorkflowRunRow>(
-    data.id === undefined
-      ? `INSERT INTO remote_agent_workflow_runs
-       (workflow_name, conversation_id, codebase_id, user_message, metadata, working_path, parent_conversation_id, user_id, parent_run_id, adopted_from_run_id, origin, item_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-       RETURNING *, CAST(origin AS TEXT) AS origin`
-      : `INSERT INTO remote_agent_workflow_runs
+    `INSERT INTO remote_agent_workflow_runs
        (workflow_name, conversation_id, codebase_id, user_message, metadata, working_path, parent_conversation_id, user_id, parent_run_id, adopted_from_run_id, origin, item_id, id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING *, CAST(origin AS TEXT) AS origin`,
@@ -173,7 +191,7 @@ async function insertRunRow(
       data.adopted_from_run_id ?? null,
       JSON.stringify(origin),
       itemId,
-      ...(data.id === undefined ? [] : [data.id]),
+      data.id ?? getDialect().generateUuid(),
     ]
   );
   const row = result.rows[0];
@@ -185,14 +203,68 @@ async function insertRunRow(
   return row;
 }
 
+/**
+ * Creating a sub-run admits it under the run limit: its tree's place covers it while the tree
+ * counts, and one created after its whole tree ended (a cancellation race with the parent's
+ * node) needs room like a new start, so it never revives an ended tree past the limit.
+ */
 export async function createWorkflowRun(data: WorkflowRunInsert): Promise<WorkflowRun> {
   try {
-    return await getDatabase().withTransaction(query => insertWorkflowRun(query, data));
+    return await getDatabase().withTransaction(async query => {
+      const full = data.parent_run_id
+        ? await runLimitRefusal(query, data.parent_run_id)
+        : undefined;
+      if (full) throw full;
+      return insertWorkflowRun(query, data);
+    });
   } catch (error) {
+    if (error instanceof RunLimitError) throw error;
     const err = error as Error;
     getLog().error({ err }, 'db.workflow_run_create_failed');
     throw err;
   }
+}
+
+async function isPending(query: TransactionQuery, id: string): Promise<boolean> {
+  const run = await query<{ status: string }>(
+    'SELECT status FROM remote_agent_workflow_runs WHERE id = $1',
+    [id]
+  );
+  return run.rows[0]?.status === 'pending';
+}
+
+/**
+ * True when the checkout the run in `remote_agent_workflow_runs` starts from (its path, or
+ * `$2`) has worktree records and none is active, or one is being removed: no claim may start
+ * it. The claim and its refusal read the same fragment.
+ */
+function claimCheckoutReleased(): string {
+  return `EXISTS (
+            SELECT 1 FROM remote_agent_isolation_environments e
+             WHERE e.provider = 'worktree'
+               AND e.codebase_id = remote_agent_workflow_runs.codebase_id
+               AND e.working_path = COALESCE(remote_agent_workflow_runs.working_path, CAST($2 AS TEXT))
+             GROUP BY e.working_path
+            HAVING SUM(CASE WHEN e.status = 'active' THEN 1 ELSE 0 END) = 0
+                OR SUM(CASE WHEN e.status = 'active' AND ${getDialect().jsonText('e.metadata', WORKTREE_REMOVAL_OWNER)} IS NOT NULL THEN 1 ELSE 0 END) > 0
+          )`;
+}
+
+/**
+ * True when run `$1` has no start request (a hand start), or its request is admitted and
+ * still holds its resource slot. The claim and its refusal read the same fragment.
+ */
+function claimAdmissionHeld(): string {
+  return `(
+            NOT EXISTS (SELECT 1 FROM remote_agent_resource_start_requests q WHERE q.id = $1)
+            OR EXISTS (
+              SELECT 1
+                FROM remote_agent_resource_start_requests q
+                JOIN remote_agent_resource_slot_holders h
+                  ON h.resource_key = q.resource_key AND h.holder_kind = 'run' AND h.holder_id = CAST(q.id AS TEXT)
+               WHERE q.id = $1 AND q.status = 'admitted'
+            )
+          )`;
 }
 
 /**
@@ -212,41 +284,45 @@ export async function claimPendingWorkflowRun(
   workingPath?: string
 ): Promise<WorkflowRun | null> {
   return getDatabase().withTransaction(async query => {
+    // The run limit goes last, so a start it refuses waits for nothing else. Only a pending run
+    // is about to execute: a start cancelled while it waits learns that from this claim.
     const held =
-      (await installHoldRefusal(query, id)) ?? (await heldItemRefusal(query, id, ['pending']));
+      (await installHoldRefusal(query, id)) ??
+      (await heldItemRefusal(query, id, ['pending'])) ??
+      ((await isPending(query, id)) ? await runLimitRefusal(query, id) : undefined);
     if (held) throw held;
+    const checkoutReleased = claimCheckoutReleased();
+    const admissionHeld = claimAdmissionHeld();
     const claimed = await query(
       `UPDATE remote_agent_workflow_runs
           SET status = 'running', last_activity_at = ${getDialect().now()},
               working_path = COALESCE(working_path, CAST($2 AS TEXT)),
               metadata = ${getDialect().jsonMerge('metadata', 3)}
         WHERE id = $1 AND status = 'pending'
-          AND NOT EXISTS (
-            SELECT 1 FROM remote_agent_isolation_environments e
-             WHERE e.provider = 'worktree'
-               AND e.codebase_id = remote_agent_workflow_runs.codebase_id
-               AND e.working_path = COALESCE(remote_agent_workflow_runs.working_path, CAST($2 AS TEXT))
-             GROUP BY e.working_path
-            HAVING SUM(CASE WHEN e.status = 'active' THEN 1 ELSE 0 END) = 0
-                OR SUM(CASE WHEN e.status = 'active' AND ${getDialect().jsonText('e.metadata', WORKTREE_REMOVAL_OWNER)} IS NOT NULL THEN 1 ELSE 0 END) > 0
-          )
-          AND (
-            NOT EXISTS (SELECT 1 FROM remote_agent_resource_start_requests q WHERE q.id = $1)
-            OR EXISTS (
-              SELECT 1
-                FROM remote_agent_resource_start_requests q
-                JOIN remote_agent_resource_slot_holders h
-                  ON h.resource_key = q.resource_key AND h.holder_kind = 'run' AND h.holder_id = CAST(q.id AS TEXT)
-               WHERE q.id = $1 AND q.status = 'admitted'
-            )
-          )`,
+          AND NOT ${checkoutReleased}
+          AND ${admissionHeld}`,
       [
         id,
         workingPath ?? null,
         JSON.stringify({ [EXECUTION_OWNER_METADATA_KEY]: currentExecutionOwner() }),
       ]
     );
-    if (claimed.rowCount !== 1) return null;
+    if (claimed.rowCount !== 1) {
+      // Read with the same predicates why a still-pending run was refused. A run that left
+      // pending belongs to whoever moved it (null); so does one whose refusal cleared since.
+      type Refusal = { released: boolean | number; held: boolean | number };
+      const row = (
+        await query<Refusal>(
+          `SELECT ${checkoutReleased} AS released, ${admissionHeld} AS held
+             FROM remote_agent_workflow_runs WHERE id = $1 AND status = 'pending'`,
+          [id, workingPath ?? null]
+        )
+      ).rows[0];
+      if (row === undefined) return null;
+      if (row.released) throw new PendingClaimRefusedError(id, 'checkout_released');
+      if (!row.held) throw new PendingClaimRefusedError(id, 'admission_revoked');
+      return null;
+    }
     const selected = await query<WorkflowRunRow>(
       'SELECT *, CAST(origin AS TEXT) AS origin FROM remote_agent_workflow_runs WHERE id = $1',
       [id]
@@ -395,15 +471,16 @@ export async function completeWorkflowRun(
           },
           artifacts
         );
+        // A limit that resets on this workflow starts its count again from this end.
+        await recordStartLimitReset(query, id);
         // The starts this end causes commit with it, and only when this write won.
         for (const receipt of result?.startReceipts ?? [])
           if (!(await insertStartReceipt(query, receipt)).replay) started.push(receipt);
         started.push(...(await insertLinkedStarts(query, result?.linkedStarts ?? [])));
-        // The asks it leaves open with it too, replacing its workflow's open set on the item.
-        if (result?.asks !== undefined) await openItemAsksForCompletedRun(query, id, result.asks);
-        // And the waits, replacing its workflow's open set of waits on the item.
-        if (result?.waits !== undefined)
-          await openItemWaitsForCompletedRun(query, id, result.waits);
+        // The asks, waits and end it leaves on its item, with it too.
+        await recordCompletedItemFacts(query, id, result);
+        // A start refused at the hand-off is recorded on this run, as the stop it causes.
+        await recordRefusedHandoffStops(query, started);
       }
       return { update, started };
     });
@@ -439,24 +516,33 @@ export async function failWorkflowRun(
   error: string,
   options: NonNullable<Parameters<IWorkflowStore['failWorkflowRun']>[2]> = {}
 ): ReturnType<IWorkflowStore['failWorkflowRun']> {
-  const { exitReason, signal, pendingLaunchToken, expectedExecutionClaim, pendingOnly } = options;
+  const {
+    exitReason,
+    signal,
+    pendingLaunchToken,
+    expectedExecutionClaim,
+    pendingOnly,
+    changeSize,
+  } = options;
+  const claimed = claimedFailureStatuses(options).map(status => `'${status}'`);
   const dialect = getDialect();
   // Both keys belong to ONE failure: the stop reason is written wholesale below, and a
   // quota schedule an older binary wrote with a previous failure is spent once the run
   // ran again. A previous failure's copy is removed before the merge, since a run can
   // reach 'running' again carrying a stale stop reason (resume, or a fan-out cancel
   // recovery) and a new failure need not write one. A failed run is not paused at
-  // anything, so its last pause cause goes too.
+  // anything, so its last pause cause goes too, and so does an earlier pass's change size.
   const metadataWithoutPriorFailure = dialect.jsonRemove(
     'metadata',
     'scheduled_resume',
     RUN_STOP_REASON_METADATA_KEY,
-    PAUSE_CAUSE_METADATA_KEY
+    PAUSE_CAUSE_METADATA_KEY,
+    CHANGE_SIZE_METADATA_KEY
   );
   const claimPredicate =
     expectedExecutionClaim === undefined
       ? ''
-      : ` AND status = 'running' AND ${dialect.jsonText('metadata', EXECUTION_CLAIM_METADATA_KEY)} ${
+      : ` AND status IN (${claimed.join(', ')}) AND ${dialect.jsonText('metadata', EXECUTION_CLAIM_METADATA_KEY)} ${
           expectedExecutionClaim === null
             ? 'IS NULL'
             : `= $${pendingLaunchToken !== undefined ? 4 : 3}`
@@ -472,12 +558,13 @@ export async function failWorkflowRun(
          WHERE id = $1 AND ${
            pendingLaunchToken !== undefined
              ? `status = 'pending' AND ${dialect.jsonText('metadata', DETACHED_LAUNCH_METADATA_KEY)} = $3`
-             : "status IN ('running', 'pending')"
+             : `status IN (${[...claimed, "'pending'"].join(', ')})`
          }${pendingOnly ? " AND status = 'pending'" : ''}${claimPredicate}`,
         [
           id,
           JSON.stringify({
             error,
+            ...(changeSize !== undefined ? { [CHANGE_SIZE_METADATA_KEY]: changeSize } : {}),
             ...(exitReason !== undefined
               ? {
                   [RUN_STOP_REASON_METADATA_KEY]: {

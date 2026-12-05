@@ -11,6 +11,7 @@ import { hasRunModelOverrides, runOverrideAppliesToRef, selectModelRef } from '.
 import { RUN_AI_CONFIGURATION_METADATA_KEY } from './run-ai-configuration';
 import { isFolderCodebase } from './run-paths';
 import { prepareRunAiConfiguration, type PreparedRunAiConfiguration } from './run-preflight';
+import { runProjectConfigRoot } from './workflow-source/load';
 import type {
   DagNode,
   IncludeDirective,
@@ -30,7 +31,7 @@ import {
   type RunDispatchMetadata,
 } from './schemas';
 import type { JsonValue } from './output-ref';
-import { resolveRunStartInputs } from './pack-settings';
+import { resolveRunStartInputs, type MisnamedPackSettings } from './pack-settings';
 import { isContainerRun, type WorkflowRunOrigin } from './schemas/workflow-run';
 import { requireTerminalStatusWrite } from './terminal-status-write';
 import { executionClaim } from './store';
@@ -59,6 +60,11 @@ export interface RunDispatch {
    * continuation, which keeps the inputs its row holds, and when the run has none.
    */
   startInputs: Record<string, JsonValue> | undefined;
+  /**
+   * A fresh run's pack settings file is missing while one under another key for the same
+   * pack exists; the start records a notice naming both. Never set on a continuation.
+   */
+  packSettingsMismatch?: MisnamedPackSettings;
   docsDir: string;
 }
 
@@ -159,6 +165,7 @@ export async function resolveRunDispatch(
       runSource,
       dispatchMetadata,
       startInputs: packs.startInputs,
+      ...(packs.settingsMismatch ? { packSettingsMismatch: packs.settingsMismatch } : {}),
       docsDir,
     },
   };
@@ -178,8 +185,12 @@ async function resolveRunPacks(
   isContinuation: boolean,
   recordedDispatch: RunDispatchMetadata | undefined
 ): Promise<{
-  metadata: Pick<RunDispatchMetadata, 'pack' | 'inputs_resolved'>;
+  metadata: Pick<
+    RunDispatchMetadata,
+    'pack' | 'pack_workflow' | 'inputs_resolved' | 'supplied_inputs'
+  >;
   startInputs: Record<string, JsonValue> | undefined;
+  settingsMismatch?: MisnamedPackSettings;
 }> {
   if (isContinuation) {
     const { pack, inputs_resolved } = recordedDispatch ?? {};
@@ -196,13 +207,19 @@ async function resolveRunPacks(
   const supplied =
     (opts.preCreatedRun ? readSubrunMetadata(opts.preCreatedRun.metadata).inputs : undefined) ??
     opts.inputs;
-  const { inputs } = await resolveRunStartInputs(cwd, workflow, supplied);
+  const { inputs, settingsMismatch } = await resolveRunStartInputs(cwd, workflow, supplied);
   return {
     metadata: {
-      ...(workflow.pack !== undefined ? { pack: workflow.pack.key } : {}),
+      ...(workflow.pack !== undefined
+        ? { pack: workflow.pack.key, pack_workflow: workflow.pack.workflow }
+        : {}),
       inputs_resolved: true,
+      ...(supplied !== undefined && Object.keys(supplied).length > 0
+        ? { supplied_inputs: Object.keys(supplied) }
+        : {}),
     },
     startInputs: inputs,
+    ...(settingsMismatch ? { settingsMismatch } : {}),
   };
 }
 
@@ -350,6 +367,7 @@ async function prepareDispatchAiConfiguration(
     return opts.preparedAiConfiguration;
   }
   return await prepareRunAiConfiguration(deps, workflow, cwd, {
+    configRoot: runProjectConfigRoot(preCreatedRun?.metadata, cwd),
     codebaseId: opts.codebaseId,
     userId: executionUserId,
     runConfig: opts.runConfig,

@@ -1,9 +1,13 @@
 import type { RunThroughput } from '@archon/workflows/throughput';
 import { printRunThroughput } from './workflow-throughput';
+import { printItemLine } from './workflow-run-items';
 import { existsSync, readdirSync, type Dirent } from 'node:fs';
 import * as archonPaths from '@archon/paths';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
-import type { DashboardWorkflowRun } from '@archon/workflows/schemas/workflow-run-listing';
+import type {
+  DashboardWorkflowRun,
+  RunOwnerObservation,
+} from '@archon/workflows/schemas/workflow-run-listing';
 import type { WorkflowEventRow } from '@archon/workflows/schemas/workflow-event';
 import { join } from 'node:path';
 import type {
@@ -16,6 +20,7 @@ import {
   isScheduledWorkflowResume,
   isWorkflowWaitContext,
   readRunStopReason,
+  readWorkflowSourceState,
   runAttention,
 } from '@archon/workflows/schemas/workflow-run';
 import { getApprovalDecisions } from '@archon/workflows/schemas/dag-node';
@@ -33,8 +38,9 @@ import { CLI_WORKFLOW_SURFACE } from '../utils/workflow-surface';
 import { writeJsonLine, writeStderr } from '../utils/stdout';
 import { formatAge, getLog } from './workflow-shared';
 import type { LatestWorkflowNotice } from '@archon/workflows/workflow-notice';
-import { formatRunUsage } from './workflow-usage';
-import { stallMessageLine } from './workflow-run-output';
+import { formatUsageReport } from '@archon/workflows/run-usage-format';
+import type { RunUsageReport } from '@archon/workflows/schemas/run-usage-report';
+import { printRefusedStart, stallMessageLine } from './workflow-run-output';
 import { printRequestedBy, type RequestedBy } from '../utils/requested-by';
 import {
   formatFanOutOutcome,
@@ -43,22 +49,60 @@ import {
   printVerboseNodes,
 } from './workflow-node-summaries';
 
+/**
+ * Where a run's definitions came from, when it read them from the base branch: the commit,
+ * the commit its code started at when that differs (a continued or reused checkout), and
+ * every file taken from a checkout, so a forgotten local edit shows.
+ */
+function printDefinitions(run: Pick<WorkflowRun, 'metadata' | 'checkout_baseline'>): void {
+  const state = readWorkflowSourceState(run.metadata);
+  const definitions = state.kind === 'recorded' ? state.record.definitions : undefined;
+  if (definitions?.from !== 'base') return;
+  const code = run.checkout_baseline?.kind === 'git' ? run.checkout_baseline.commit : null;
+  const differs =
+    code && code !== definitions.commit ? `; code starts at ${code.slice(0, 12)}` : '';
+  console.log(
+    `  Definitions: ${definitions.remote === undefined ? '' : `${definitions.remote}/`}${definitions.branch} at ${definitions.commit.slice(0, 12)}${differs}`
+  );
+  printFiles(`Local files from ${definitions.checkout}`, definitions.local_files);
+  if (definitions.run_files)
+    printFiles(
+      `Files from the parent run's checkout ${definitions.run_files.checkout}`,
+      definitions.run_files.files
+    );
+}
+
+function printFiles(title: string, files: readonly { change: string; path: string }[]): void {
+  if (files.length === 0) return;
+  console.log(`  ${title}:`);
+  for (const file of files) console.log(`    ${file.change} ${file.path}`);
+}
+
 export async function printStatusRun(
   host: WorkflowHost,
   run: DashboardWorkflowRun,
   verbose: boolean | undefined,
-  notice?: LatestWorkflowNotice
+  notice?: LatestWorkflowNotice,
+  owner?: RunOwnerObservation | null
 ): Promise<void> {
   const age = formatAge(run.started_at);
   console.log(`  ID:     ${run.id}`);
   console.log(`  Name:   ${run.workflow_name}`);
+  printItemLine(run.item_key);
   console.log(`  Path:   ${run.working_path ?? '(none)'}`);
   console.log(`  Status: ${run.status}`);
+  // Only a run reported unreachable has a move to name; `unknown` has none.
+  const ownerLine =
+    owner === 'unreachable'
+      ? `unreachable — resume: archon workflow resume ${run.id}   abandon: archon workflow abandon ${run.id}`
+      : (owner ?? null);
+  if (ownerLine !== null) console.log(`  Owner:  ${ownerLine}`);
   const pauseLine = operatorPauseLine(run);
   if (pauseLine !== undefined) console.log(pauseLine);
   await printRunAttention(host, run);
   const outcome = displayedRunOutcome(run);
   if (outcome !== null) console.log(`  Authored outcome: ${outcome}`);
+  printDefinitions(run);
   console.log(`  Age:    ${age}`);
   if (notice !== undefined) {
     // The run's own latest account of what it is doing or did.
@@ -492,6 +536,7 @@ export function printRunDetail(
     verbose: boolean | undefined;
     requestedBy?: RequestedBy;
     throughput?: RunThroughput;
+    usage: RunUsageReport;
   }
 ): void {
   const { transcriptPath, terminalRecord, leaveBehind, events, verbose } = detail;
@@ -500,13 +545,15 @@ export function printRunDetail(
   printRequestedBy(detail.requestedBy);
   console.log(`  Path:   ${run.working_path ?? '(none)'}`);
   console.log(`  Start:  ${describeCheckoutBaseline(run.checkout_baseline)}`);
+  printDefinitions(run);
   console.log(`  Transcript: ${transcriptPath ?? '(unavailable)'}`);
   console.log(`  Status: ${run.status}`);
   const outcome = displayedRunOutcome(run);
   if (outcome !== null) console.log(`  Authored outcome: ${outcome}`);
+  printRefusedStart(run);
   printReason(terminalRecord);
   console.log(`  Age:    ${formatAge(run.started_at)}`);
-  for (const line of formatRunUsage(run.metadata)) console.log(line);
+  for (const line of formatUsageReport(detail.usage)) console.log(line);
   printRunThroughput(detail.throughput);
   printRunPauseLines(run);
   // Only a failed run's stop reason describes how it ended. A run can leave 'failed'

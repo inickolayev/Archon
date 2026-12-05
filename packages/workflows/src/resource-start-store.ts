@@ -1,4 +1,7 @@
 import { requestingRun } from './schemas/resource-start';
+import type { ItemStart } from './schemas/item-role';
+import type { HeldItemStart, ItemNamingHeldStart } from './schemas/item-held-start';
+export type { HeldItemStart } from './schemas/item-held-start';
 import { workflowNoticeDataSchema, WORKFLOW_NOTICE_LIMITS } from './workflow-notice';
 import { createLogger } from '@archon/paths';
 import {
@@ -6,6 +9,10 @@ import {
   DEFAULT_RESOURCE_CAPACITY,
   readAdmissionCheckoutGuard,
 } from './schemas/resource-start';
+import type { RunLimitState } from './schemas/run-limit';
+import type { StartRefusalReason } from './schemas/run-metadata';
+import type { FileSettingRefusal } from './schemas/pack-settings';
+import type { BindingRefusal } from './schemas/binding-refusal';
 import type { z } from 'zod';
 import type { AwaitingExecution, StartExecutorObservation } from './schemas/start-executor';
 import type {
@@ -26,13 +33,15 @@ import {
   pendingWorkflowWaitDeadline,
   workflowWaitDue,
   readCapacityWait,
+  type WorkflowItem,
   type WorkflowRun,
   type WorkflowRunStatus,
 } from './schemas/workflow-run';
+import type { ProcessOwner } from '@archon/paths/process-owner';
 import type { WorkflowResource } from './schemas/resource-name';
 import type { ResumeClaimCursor, ResumeRefusal } from './store';
-import { itemHolder, itemHoldKey } from './item-hold';
-import type { AttentionRead } from './schemas/attention-degraded';
+import { itemHolder } from './item-hold';
+import type { StartLimitStanding } from './start-limit';
 
 export type { AwaitingExecution, StartExecutorObservation } from './schemas/start-executor';
 
@@ -203,16 +212,77 @@ export type HeldStart =
       queuedAt: string;
     };
 
-/** A held `trigger` start on one item, as the item read lists it. */
-export type HeldItemStart = Pick<
-  Extract<HeldStart, { kind: 'trigger' }>,
-  'receiptId' | 'bindingId' | 'workflow' | 'receivedAt'
->;
+/**
+ * A binding start refused for a stored reason (`refusal`) that no run caused: a fire, a
+ * schedule, a webhook or a label made it. Its `codebase` is the project its checkout is
+ * registered as, and `item` the item its key names there once that exists.
+ */
+export interface RefusedStart {
+  receiptId: string;
+  bindingId: string;
+  hostId: string | null;
+  workflow: string | null;
+  itemKey: string;
+  refusal: BindingRefusal;
+  refusedAt: string;
+  codebase: { id: string; name: string; default_cwd: string } | null;
+  item: WorkflowItem | null;
+}
+
+/**
+ * A binding preparation a process claimed and has not finished: the binding is `preparing`.
+ * `preparer` is the process that claimed it, or null when an older binary claimed it or the
+ * record does not read; only with it can a reader prove the preparer gone. `codebase` is the
+ * project its checkout is registered as, and `item` the item it starts on once that exists.
+ */
+export interface PreparingStart {
+  receiptId: string;
+  bindingId: string;
+  hostId: string | null;
+  ownerId: string;
+  preparer: ProcessOwner | null;
+  workflow: string | null;
+  itemKey: string | null;
+  codebase: { id: string; name: string; default_cwd: string } | null;
+  item: WorkflowItem | null;
+  claimedAt: string;
+}
+
+/** A queued request whose stored launch does not read, and what it holds behind it. */
+export interface UnreadableQueuedStart {
+  requestId: string;
+  resource: string;
+  hostId: string;
+  itemId: string | null;
+  queuedAt: string;
+  /** How many requests are queued behind it on its resource and host. */
+  behind: number;
+}
 
 /** A binding preparation the install hold turned back: the binding is pending again. */
 export interface HeldPreparation {
   status: 'held';
   hold: InstallHold;
+}
+
+/**
+ * A binding start admission refused at its binding's start limit on the item (`limit`), or
+ * because a limited start names no item to count on. The binding is `rejected` with
+ * `reason`; no request or run is written.
+ */
+export interface RefusedPreparation {
+  status: 'refused';
+  reason: string;
+}
+
+/**
+ * The start limits on one item: each limit a start request on it counted under or raised,
+ * with where it stands (`startLimitStanding`), and for each request that counted under a
+ * limit, that limit's name by request id, which is the run id of its run.
+ */
+export interface ItemStartLimits {
+  limits: StartLimitStanding[];
+  countedUnder: Record<string, string>;
 }
 
 /**
@@ -339,7 +409,8 @@ export interface ReusableCheckout {
   workingPath: string;
 }
 
-function checkoutKeys(
+/** The checkout keys a run holds: its launch checkout, its working path, and their aliases. */
+export function checkoutKeys(
   launch: PreparedWorkflowLaunch | undefined,
   workingPath: string | null | undefined,
   reusable: readonly ReusableCheckout[]
@@ -390,7 +461,10 @@ export interface ResourceSlotOccupancy {
   /** Live holders, oldest first. */
   holders: readonly { id: string }[];
   waiters: readonly CapacityWaiter[];
-  /** Valid prefix of queued start requests, oldest first. */
+  /**
+   * Valid prefix of queued start requests in queue order: starts on an item with priority
+   * first, then ordinary ones, each group oldest first.
+   */
   queue: readonly QueuedStart[];
   /** Damage at the next queue position prevents admitting successors. */
   queueError?: Error;
@@ -405,10 +479,20 @@ export interface ResourceSlotOccupancy {
    * starts of one workflow on one item can name different resources.
    */
   heldItems: ReadonlyMap<string, string>;
+  /** Every item with priority, its own or through an item it is `part_of` (`hasPriority`). */
+  priorityItems: ReadonlySet<string>;
+}
+
+/** Whether a start on `itemId` queues ahead of ordinary starts: its item has priority. */
+export function hasPriority(
+  slot: Pick<ResourceSlotOccupancy, 'priorityItems'>,
+  itemId: string | null
+): boolean {
+  return itemId !== null && slot.priorityItems.has(itemId);
 }
 
 /** The run that holds the start's item for its workflow, other than the start's own run. */
-function queuedItemHolder(
+export function queuedItemHolder(
   held: ReadonlyMap<string, string>,
   start: Pick<QueuedStart, 'launch' | 'itemId'>
 ): string | undefined {
@@ -419,7 +503,8 @@ function queuedItemHolder(
   });
 }
 
-function checkoutHolder(
+/** The run that holds the checkout `launch` locks, other than its own run. */
+export function checkoutHolder(
   slot: Pick<
     ResourceSlotOccupancy,
     'heldCheckouts' | 'foreignHeldCheckouts' | 'unknownForeignCheckoutHolder'
@@ -438,7 +523,8 @@ function checkoutHolder(
   return holders.find(holder => holder !== undefined && holder !== launch.run.id);
 }
 
-function validQueuedStarts(slot: ResourceSlotOccupancy): QueuedStart[] {
+/** The queued starts whose admission guard reads; a corrupt one is logged and passed over. */
+export function validQueuedStarts(slot: ResourceSlotOccupancy): QueuedStart[] {
   return slot.queue.filter(start => {
     try {
       readAdmissionCheckoutGuard(start.launch);
@@ -457,7 +543,7 @@ function validQueuedStarts(slot: ResourceSlotOccupancy): QueuedStart[] {
 }
 
 /**
- * The queued requests that could run now, oldest first. A request whose checkout or item a
+ * The queued requests that could run now, in queue order. A request whose checkout or item a
  * live run holds keeps its place and is passed over until that frees, so FIFO holds per
  * checkout and per item, and the slot goes to the next request that can run.
  */
@@ -473,7 +559,9 @@ function runnableQueue(slot: ResourceSlotOccupancy): QueuedStart[] {
  * What keeps a new start request for `launch`, made by `hostId`, from being admitted now.
  *
  * An older request of the same host that could run keeps FIFO even when a slot is free:
- * that host is acting now, and its own queue goes first. An older request of another host
+ * that host is acting now, and its own queue goes first. A new start is the newest of its
+ * rank, so a start on an item with priority (`hasPriority`) is held only by an older priority
+ * request, and passes ordinary ones. An older request of another host
  * is waiting only for that host to drain it. It holds no slot and blocks nothing; it keeps
  * its place and takes the next free slot when its host drains. So a hand start (which no
  * queued request shares a host with) takes any free slot, and on a busy resource can
@@ -495,7 +583,10 @@ export function resourceStartBlocker(
   // item read names the holder only when it is the run on the same item.
   const itemRun = queuedItemHolder(slot.heldItems, { launch, itemId });
   if (itemRun !== undefined) return { kind: 'run', id: itemRun };
-  const older = runnableQueue(slot).find(start => start.hostId === hostId);
+  const priority = hasPriority(slot, itemId);
+  const older = runnableQueue(slot).find(
+    start => start.hostId === hostId && (!priority || hasPriority(slot, start.itemId))
+  );
   if (older) return { kind: 'request', id: older.id };
   const holder = checkoutHolder(slot, launch);
   if (holder !== undefined) return { kind: 'run', id: holder };
@@ -503,31 +594,6 @@ export function resourceStartBlocker(
   return first && slot.holders.length + slot.waiters.length >= slot.capacity
     ? { kind: 'run', id: first.id }
     : null;
-}
-
-/**
- * The queued requests a drain by `hostId` admits now, in order. A request of another
- * host is passed over: it waits only for its own host's drain and blocks no other host
- * (see `resourceStartBlocker`). A request admitted here holds its checkout and its item
- * for the rest of the drain.
- */
-export function drainableStarts(slot: ResourceSlotOccupancy, hostId: string): QueuedStart[] {
-  const free = slot.capacity - slot.holders.length - slot.waiters.length;
-  const held = new Map(slot.heldCheckouts);
-  const heldItems = new Map(slot.heldItems);
-  const admitted: QueuedStart[] = [];
-  for (const start of validQueuedStarts(slot)) {
-    if (admitted.length >= free) break;
-    if (checkoutHolder({ ...slot, heldCheckouts: held }, start.launch) !== undefined) continue;
-    if (queuedItemHolder(heldItems, start) !== undefined) continue;
-    if (start.hostId !== hostId) continue;
-    admitted.push(start);
-    for (const checkout of checkoutKeys(start.launch, undefined, slot.reusableCheckouts))
-      held.set(checkout, start.id);
-    if (start.itemId !== null)
-      heldItems.set(itemHoldKey(start.launch.run.workflow_name, start.itemId), start.id);
-  }
-  return admitted;
 }
 
 /**
@@ -608,6 +674,27 @@ export interface IResourceStartStore {
   listHeldStarts(): Promise<HeldStart[]>;
   /** The unprepared binding starts on item `itemId`. A store without items returns none. */
   listHeldItemStarts(itemId: string): Promise<HeldItemStart[]>;
+  /**
+   * The unprepared binding starts that name an item, across the install, each with the item it
+   * names, so a read of many items reads them once; one whose checkout matches several
+   * projects is listed unplaced, never left out. A store without items returns none.
+   */
+  listAllHeldItemStarts(): Promise<ItemNamingHeldStart[]>;
+  /** Every start on item `itemId` with no run yet (`ItemStart`). Itemless stores: none. */
+  listItemStarts(itemId: string): Promise<ItemStart[]>;
+  /** Every binding a process is preparing now. A store that records no preparer returns none. */
+  listPreparingStarts(): Promise<PreparingStart[]>;
+  /**
+   * The refused starts no existing run caused (a run whose stop would show them) that are still their item's newest step: neither the
+   * same binding nor any run has started on the item since. A store without items has none.
+   */
+  listRefusedStarts(): Promise<RefusedStart[]>;
+  /**
+   * The install's run limit (`concurrency.runs`), how many run trees count against it now and
+   * the queued starts only it holds (`RunLimitState`); null when none is set. A store without
+   * the limit reports none.
+   */
+  getRunLimit(): Promise<RunLimitState | null>;
   admitResourceStart(intent: ResourceStartIntent): Promise<ResourceStartDisposition>;
   /**
    * Admit an existing pending run that no binding started onto `resource` now, or return
@@ -665,16 +752,25 @@ export interface IResourceStartStore {
    * store without items returns none.
    */
   listSkippedItemStarts(itemId: string): Promise<SkippedItemStart[]>;
-  /**
-   * The runs that hold their item (`holdsItem`) while a later start of their workflow on
-   * it waits: a queued start request, or a pending hand start that holds nothing. A holder
-   * the store cannot read is reported `run_unreadable`. A store without items returns none.
-   */
-  listWaitedItemHolders(): Promise<AttentionRead<WorkflowRun>[]>;
   listQueuedResourceStartsForHost(hostId: string): Promise<QueuedResourceStartInspection[]>;
+  /** The start limits on item `itemId`. A store without items reports none. */
+  readItemStartLimits(itemId: string): Promise<ItemStartLimits>;
   /** The starts on item `itemId` whose status is `queued`, in queue order. */
   listQueuedItemStarts(itemId: string): Promise<QueuedItemStart[]>;
-  withdrawQueuedResourceStart(id: string): Promise<PreparedWorkflowLaunch | null>;
+  /**
+   * Withdraw a queued request: the launch it held, `launch: null` when its stored launch does
+   * not read (it is withdrawn all the same, so it no longer holds the queue behind it), or
+   * null when the request is not queued.
+   */
+  withdrawQueuedResourceStart(
+    id: string
+  ): Promise<{ launch: PreparedWorkflowLaunch | null } | null>;
+  /**
+   * The queued requests whose stored launch does not read, oldest first. Admission keeps
+   * queue order, so each holds every request queued behind it on its resource and host until
+   * it is withdrawn. A store that parses every request when it reads it has none.
+   */
+  listUnreadableQueuedStarts(): Promise<UnreadableQueuedStart[]>;
   claimStartBindingPreparation(input: {
     receiptId: string;
     bindingId: string;
@@ -683,11 +779,13 @@ export interface IResourceStartStore {
   /**
    * Admit a prepared binding start. `resource` is the bound workflow's declaration; see
    * `preparedBindingStart` for what it changes. Under the install hold nothing is admitted
-   * and the binding is pending again, so the lift prepares it anew.
+   * and the binding is pending again, so the lift prepares it anew. A binding at its start
+   * limit on the item is refused (`RefusedPreparation`) in the same transaction that would
+   * admit it, so two starts cannot both take the last one.
    */
   completeStartBindingPreparation(
     input: PreparedBindingInput & { ownerId: string }
-  ): Promise<ResourceStartDisposition | HeldPreparation | null>;
+  ): Promise<ResourceStartDisposition | HeldPreparation | RefusedPreparation | null>;
   failStartBindingPreparation(input: {
     receiptId: string;
     bindingId: string;
@@ -696,10 +794,42 @@ export interface IResourceStartStore {
     error: string;
     /** The one preparation failure whose detail is stored: a refusal for the pack's forge needs. */
     forgeRefusal?: ForgeRefusal;
+    /**
+     * Why a rejected start was refused. When the start was caused by a run's end or settled
+     * asks, the SQL store records it as a stop on that run in the same write, so the run, its
+     * item and attention show it; the file store records no stop.
+     */
+    refusal?: StartRefusalReason;
+    /** The setting a `file_setting_missing` refusal is about, recorded with it on the binding and the stop. */
+    fileSetting?: FileSettingRefusal;
   }): Promise<boolean>;
   resetStartBindingPreparation(input: {
     receiptId: string;
     bindingId: string;
     ownerId: string;
   }): Promise<boolean>;
+  /**
+   * Replace the intent of a binding this owner is preparing, with the fields stored beside
+   * it (its revision, host, item key, start limit and event inputs); the recorded checkout
+   * hand-off is kept. False when the owner no longer prepares it. Preparation then reads
+   * the new intent, and so does admission.
+   */
+  replaceStartBindingIntent(input: {
+    receiptId: string;
+    bindingId: string;
+    ownerId: string;
+    intent: ResourceStartBindingIntent;
+  }): Promise<boolean>;
+  /**
+   * Take a queued request of this receipt's binding out of its queue and put the binding
+   * back to pending, in one write under admission, so it is prepared again. The request is
+   * kept as withdrawn, no longer one of the binding's requests. Returns the launch it held,
+   * whose captured source the caller releases, or null when the request is no longer queued
+   * (another process admitted or withdrew it) or its launch does not read.
+   */
+  returnQueuedStartToPreparation(input: {
+    requestId: string;
+    receiptId: string;
+    bindingId: string;
+  }): Promise<PreparedWorkflowLaunch | null>;
 }

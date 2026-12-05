@@ -63,20 +63,36 @@ export function PendingInputBanner({
         </span>
       </div>
       <div className="flex min-h-0 flex-col gap-2 overflow-y-auto px-6">
-        {ownerLost.map(holder => (
-          <OwnerLostCard key={holder.runId} holder={holder} showProject={showProject} />
-        ))}
-        {runs.map(run => (
-          <PendingInputCard
-            key={run.id}
-            run={run}
-            showProject={showProject}
-            onDismiss={onDismiss}
-          />
-        ))}
-        <ItemAsksSection {...itemAsks} showProject={showProject} />
+        <PendingInputList
+          runs={runs}
+          ownerLost={ownerLost}
+          showProject={showProject}
+          onDismiss={onDismiss}
+          itemAsks={itemAsks}
+        />
       </div>
     </div>
+  );
+}
+
+/** Everything that waits on the operator, one card each: the banner's list and the Needs you page. */
+export function PendingInputList({
+  runs,
+  ownerLost = [],
+  showProject,
+  onDismiss,
+  itemAsks,
+}: PendingInputBannerProps): ReactElement {
+  return (
+    <>
+      {ownerLost.map(holder => (
+        <OwnerLostCard key={holder.runId} holder={holder} showProject={showProject} />
+      ))}
+      {runs.map(run => (
+        <PendingInputCard key={run.id} run={run} showProject={showProject} onDismiss={onDismiss} />
+      ))}
+      <ItemAsksSection {...itemAsks} showProject={showProject} />
+    </>
   );
 }
 
@@ -102,7 +118,7 @@ function PendingInputCard({ run, showProject, onDismiss }: PendingInputCardProps
             className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-warning"
           />
           <span className="shrink-0 text-console-10 font-semibold uppercase tracking-console-label text-warning">
-            {runStatusLabel(run)}
+            {runStatusLabel(run, Date.now())}
           </span>
           <span className="mx-1 h-3 w-px shrink-0 bg-border" aria-hidden />
           <span className="text-sm font-medium text-text-primary">{run.workflow}</span>
@@ -176,8 +192,9 @@ function PendingInputCard({ run, showProject, onDismiss }: PendingInputCardProps
 }
 
 /**
- * A run whose owner is gone while it holds its item. The engine never ends it by itself:
- * the operator resumes it, or abandons it so later starts on the item can run.
+ * A run whose owner is gone. The engine never ends it by itself: the operator resumes it,
+ * or abandons it so what it holds is free. A pending start no process runs is started once
+ * with `archon trigger execute`, which this card names rather than runs.
  */
 function OwnerLostCard({
   holder,
@@ -214,7 +231,6 @@ function OwnerLostCard({
       setBusy(false);
     }
   };
-  const item = holder.itemKey ?? '(unread)';
   return (
     <article
       data-owner-lost-run-id={holder.runId}
@@ -241,19 +257,32 @@ function OwnerLostCard({
           ) : null}
         </div>
         <p className="mt-3 text-sm text-text-primary">
-          {holder.observedStatus} but its owner is gone, holding item{' '}
-          <span className="font-mono">{item}</span>: later starts of {holder.workflow} on it wait
-          behind it.
+          {holder.start === null
+            ? `${holder.observedStatus} but its owner is gone`
+            : 'admitted but not started, and no process runs it'}
+          {holder.itemKey === null ? '' : ', holding item '}
+          {holder.itemKey === null ? null : <span className="font-mono">{holder.itemKey}</span>}
+          {holder.start === null ? null : (
+            <>
+              . Start it with{' '}
+              <span className="font-mono">
+                archon trigger execute {holder.start.requestId} --host {holder.start.hostId}
+              </span>
+            </>
+          )}
+          .
         </p>
         <div className="mt-3 flex items-center gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void act('resume')}
-            className="rounded border border-border px-3 py-1 text-console-12 text-text-primary hover:bg-surface-hover disabled:opacity-50"
-          >
-            Resume
-          </button>
+          {holder.start === null ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void act('resume')}
+              className="rounded border border-border px-3 py-1 text-console-12 text-text-primary hover:bg-surface-hover disabled:opacity-50"
+            >
+              Resume
+            </button>
+          ) : null}
           <button
             type="button"
             disabled={busy}

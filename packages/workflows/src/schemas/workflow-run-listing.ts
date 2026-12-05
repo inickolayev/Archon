@@ -24,6 +24,19 @@ export const dashboardWorkflowRunSchema = workflowRunSchema.extend({
    * through the join — a test, a fixture — should not have to name a person to be valid.
    */
   user_display_name: z.string().nullish(),
+  /**
+   * The item this run is on, as its key reads in that item's project (`owner/repo#123`
+   * for a forge item; the engine never parses it). Null for a run on none. Joined from
+   * the item the run's stored `item_id` names, so a `workflow:` sub-run, which carries
+   * no `item_id` of its own, reads as none here too.
+   */
+  item_key: z.string().nullable(),
+  /**
+   * What that item is called, as whoever knows it recorded it (`archon workflow title`).
+   * Null for a run on no item and for an item nobody titled. Shown as recorded: the
+   * engine never derives it from the key or reads a forge for it.
+   */
+  item_title: z.string().nullable(),
   platform_type: z.string().nullable(),
   worker_platform_id: z.string().nullable(),
   parent_platform_id: z.string().nullable(),

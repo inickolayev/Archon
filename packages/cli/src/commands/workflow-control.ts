@@ -24,6 +24,7 @@ import {
 } from '@archon/core/operations/workflow-operations';
 import { cliActor } from '../utils/calling-node';
 import { writeJsonLine } from '../utils/stdout';
+import { CLI_WORKFLOW_SURFACE } from '../utils/workflow-surface';
 import {
   getLog,
   printJsonWriteError,
@@ -33,7 +34,6 @@ import {
 } from './workflow-shared';
 import { runDetachedControlCommand } from './workflow-detach';
 import { assertResumeWorkingPathExists } from './workflow-isolation';
-import { workflowRunCommand } from './workflow-run-owned';
 
 /**
  * Resume a workflow run by ID: a failed or paused one, or a running one whose owner is
@@ -66,16 +66,11 @@ export async function workflowResumeCommand(
     const resolvedId = await resolveRunIdArg(host, runId, cwd);
     return runDetachedControlCommand(resolvedId, 'resume', json, cwd, async () => {
       const run = await resumeWorkflowOp(resolvedId);
-      // The inline path below refuses a run with no recorded working path, or one
-      // whose checkout is gone. Check both here too, on the run the precheck already
-      // holds: otherwise the parent acks success and the child throws where nobody
-      // reads it.
-      if (!run.working_path) {
-        throw new Error(
-          `Workflow run '${resolvedId}' has no working path recorded.\n` +
-            'Cannot determine where to resume. The run may be too old.'
-        );
-      }
+      // The inline path below refuses a run whose checkout is gone. Check here too, on
+      // the run the precheck already holds: otherwise the parent acks success and the
+      // child throws where nobody reads it. Resume itself refuses a run with no working
+      // path, naming the command that starts it again.
+      if (!run.working_path) throw new Error(`Workflow run '${resolvedId}' has no working path.`);
       assertResumeWorkingPathExists(run.working_path);
       return run;
     });
@@ -108,12 +103,8 @@ export async function workflowResumeCommand(
 
   const resolvedId = await resolveRunIdArg(host, runId, cwd);
   const run = await resumeWorkflowOp(resolvedId);
-  if (!run.working_path) {
-    throw new Error(
-      `Workflow run '${resolvedId}' has no working path recorded.\n` +
-        'Cannot determine where to resume. The run may be too old.'
-    );
-  }
+  // Resume refuses a run with no working path; this narrows the type.
+  if (!run.working_path) throw new Error(`Workflow run '${resolvedId}' has no working path.`);
   console.log(`Resuming workflow: ${run.workflow_name}`);
   console.log(`Path: ${run.working_path}`);
   console.log('');
@@ -126,6 +117,9 @@ export async function workflowResumeCommand(
     : undefined;
 
   // Re-execute this run via workflowRunCommand; it skips already-completed nodes.
+  // Loaded only when a control command continues the run inline, so the others do not
+  // load workflow execution and discovery.
+  const { workflowRunCommand } = await import('./workflow-run-owned');
   try {
     await workflowRunCommand(host, run.working_path, run.workflow_name, run.user_message ?? '', {
       // Continue from the source this run froze, not a fresh capture of the target.
@@ -339,6 +333,7 @@ async function continueAnsweredRun(
       ? await resolveDiscoveryCwdForCodebase(host, resolvedId, result.codebaseId, action)
       : undefined;
 
+    const { workflowRunCommand } = await import('./workflow-run-owned');
     await workflowRunCommand(host, workingPath, result.workflowName, result.userMessage ?? '', {
       // Continue from the source this run froze, not a fresh capture of the target.
       continuationRun: (await host.deps.store.getWorkflowRun(resolvedId)) ?? undefined,
@@ -374,7 +369,7 @@ async function continueAnsweredRun(
     );
     throw new Error(
       `${failure.failurePrefix} failed to resume workflow '${result.workflowName}': ${err.message}\n` +
-        `The ${failure.recorded} was recorded. Run 'bun run cli workflow resume ${resolvedId}' to retry.`,
+        `The ${failure.recorded} was recorded. Run '${CLI_WORKFLOW_SURFACE.formatWorkflowCommand(`resume ${resolvedId}`)}' to retry.`,
       { cause: err }
     );
   }

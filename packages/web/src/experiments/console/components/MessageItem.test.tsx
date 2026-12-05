@@ -25,6 +25,8 @@ const message = (over: Partial<Message> = {}): Message => ({
   dispatch: null,
   workflowResult: null,
   files: [],
+  nodeText: null,
+  engineNotice: false,
   ...over,
 });
 

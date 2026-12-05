@@ -1,26 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { getArchonConfigPath, getArchonHome } from '@archon/paths/archon-paths';
-import { getPluginsPath } from '@archon/paths';
 import { discoverPlugins, type PluginDiscovery, type SourcePlugin } from '@archon/forge/discovery';
-import { readForgeConfig, sourceForgePlugins } from '@archon/forge/host-plugins';
+import { type HostForgeDiscovery, hostForgeDiscovery } from '@archon/forge/host-plugins';
 import { checkForgeAccess, dispatchForge, type ForgeOperationAudit } from '@archon/forge/dispatch';
-import { type ForgePluginConfig, forgePluginConfigSchema } from '@archon/forge/plugin-config';
 import {
   forgeRequestSchema,
   isMutationRequest,
   mutationTarget,
   mutationAttempt,
   type ForgeRequest,
+  type ForgeResponse,
 } from '@archon/forge/operations';
 import {
   cliForgeCheckRequestSchema,
   cliForgeMetadataRequestSchema,
   cliForgeResponseSchema,
+  type CliForgeItemRecord,
   type CliForgeResponse,
 } from '@archon/forge';
 import { z } from '@hono/zod-openapi';
 import { writeJsonLine } from '../utils/stdout';
+import type { recordRunChange, recordRunMerge, RunMergeFacts } from './forge-merge-record';
 
 async function persistAudit(audit: ForgeOperationAudit, runId: string): Promise<void> {
   const { persistWorkflowEvent } = await import('@archon/core/db/workflow-events');
@@ -48,6 +48,8 @@ interface ForgeCommandDependencies {
   readConfig?: () => Promise<unknown>;
   sourcePlugins?: readonly SourcePlugin[];
   audit?: typeof persistAudit;
+  recordMerge?: typeof recordRunMerge;
+  recordChange?: typeof recordRunChange;
   write?: typeof writeJsonLine;
   env?: NodeJS.ProcessEnv;
 }
@@ -71,10 +73,10 @@ interface ForgeCommandContext {
 type ForgeDispatchResult = Awaited<ReturnType<typeof dispatchForge>>;
 
 interface ForgeInput {
-  archonHome: string;
   op: string | undefined;
   supplied: object;
-  config: ForgePluginConfig;
+  /** Where metadata, check and dispatch find plugins, from the trusted environment. */
+  discovery: HostForgeDiscovery;
 }
 
 export async function forgeCommand(
@@ -99,8 +101,18 @@ export async function forgeCommand(
     if (input.op === 'check') return await answerCheck(input, context);
     const result = await dispatchRequest(input, context);
     response = result.response;
-    const auditFailure = await auditOperation(result.audit, response, context);
-    if (auditFailure !== undefined) return auditFailure;
+    const runId = env.WORKFLOW_ID;
+    if (runId) {
+      const recorded = await recordRunFacts(runId, result, context);
+      if (recorded.itemRecord) response = { ...response, itemRecord: recorded.itemRecord };
+      for (const line of recorded.stderr) process.stderr.write(`${line}\n`);
+      if (recorded.failed) {
+        // Retain the actual operation outcome on stdout. A failure to record it is a
+        // separate failure and never rewrites an observed result as a refusal.
+        await writeResponse(response, context);
+        return 2;
+      }
+    }
   } catch (error) {
     response = failureResponse(error, context);
   }
@@ -113,9 +125,6 @@ async function readForgeInput(
   options: ForgeCommandOptions,
   context: ForgeCommandContext
 ): Promise<ForgeInput> {
-  // Config and plugin discovery resolve from the same trusted environment the plugin
-  // runs in, never from this process's ambient env.
-  const archonHome = getArchonHome(context.trustedEnv);
   const op = subcommand === 'checks' ? 'checks.state' : subcommand;
   if (options.data !== undefined && options.dataFile !== undefined) {
     throw new Error('Supply the request through --data or --data-file, not both');
@@ -128,55 +137,21 @@ async function readForgeInput(
   if (typeof supplied !== 'object' || supplied === null || Array.isArray(supplied)) {
     throw new Error('--data must be a JSON object');
   }
-  const { readConfig } = context.dependencies;
-  const config = forgePluginConfigSchema.parse(
-    readConfig
-      ? await readConfig()
-      : await readForgeConfig(options.configPath ?? getArchonConfigPath(archonHome))
-  );
-  return { archonHome, op, supplied, config };
-}
-
-/**
- * Where metadata, check, dispatch and `validate workflows` all find plugins, so a
- * preflight never answers for a different plugin than the one dispatch runs.
- */
-function discoveryOptions(
-  archonHome: string,
-  config: ForgePluginConfig,
-  trustedEnv: NodeJS.ProcessEnv,
-  sourcePlugins: readonly SourcePlugin[] = sourceForgePlugins()
-): {
-  config: ForgePluginConfig;
-  env: NodeJS.ProcessEnv;
-  pluginsDir: string;
-  sourcePlugins: readonly SourcePlugin[];
-} {
-  return {
-    config,
-    env: trustedEnv,
-    // The trusted directory `archon plugin add` writes; repo env cannot move it.
-    pluginsDir: getPluginsPath(archonHome),
-    sourcePlugins,
-  };
-}
-
-function trustedDiscovery(
-  { archonHome, config }: ForgeInput,
-  { trustedEnv, dependencies }: ForgeCommandContext
-): ReturnType<typeof discoveryOptions> {
-  return discoveryOptions(archonHome, config, trustedEnv, dependencies.sourcePlugins);
+  // Config and plugin discovery resolve from the same trusted environment the plugin
+  // runs in, never from this process's ambient env.
+  const discovery = await hostForgeDiscovery(context.trustedEnv, {
+    configPath: options.configPath,
+    readConfig: context.dependencies.readConfig,
+    sourcePlugins: context.dependencies.sourcePlugins,
+  });
+  return { op, supplied, discovery };
 }
 
 /** The forge plugins this install loads, discovered as every `archon forge` command does. */
 export async function discoverInstalledForgePlugins(
   trustedEnv: NodeJS.ProcessEnv
 ): Promise<PluginDiscovery> {
-  const archonHome = getArchonHome(trustedEnv);
-  const config = forgePluginConfigSchema.parse(
-    await readForgeConfig(getArchonConfigPath(archonHome))
-  );
-  return discoverPlugins(discoveryOptions(archonHome, config, trustedEnv));
+  return discoverPlugins(await hostForgeDiscovery(trustedEnv));
 }
 
 /**
@@ -187,7 +162,7 @@ async function answerMetadata(input: ForgeInput, context: ForgeCommandContext): 
   const { op, supplied } = input;
   const { operationId, write } = context;
   const { host } = cliForgeMetadataRequestSchema.parse({ ...supplied, op, operationId });
-  const discovery = await discoverPlugins(trustedDiscovery(input, context));
+  const discovery = await discoverPlugins(input.discovery);
   const plugin = discovery.byHost.get(host.toLowerCase());
   if (plugin) {
     await write({ operationId, ok: true, result: { op: 'metadata', value: plugin.metadata } });
@@ -218,7 +193,7 @@ async function answerCheck(input: ForgeInput, context: ForgeCommandContext): Pro
   const { operationId, env, write } = context;
   const request = cliForgeCheckRequestSchema.parse({ ...supplied, op, operationId });
   const check = await checkForgeAccess(request, {
-    ...trustedDiscovery(input, context),
+    ...input.discovery,
     credentialEnv: env,
   });
   if (!check.ok) {
@@ -258,7 +233,7 @@ async function dispatchRequest(
   attempt.request = forgeRequestSchema.parse({ ...supplied, operationId, op });
   attempt.dispatched = true;
   const result = await (context.dependencies.dispatch ?? dispatchForge)(attempt.request, {
-    ...trustedDiscovery(input, context),
+    ...input.discovery,
     // Repo scope may supply the credential named by trusted user config. It
     // cannot replace executable discovery or the plugin's runtime identity.
     credentialEnv: context.env,
@@ -267,26 +242,124 @@ async function dispatchRequest(
   return result;
 }
 
-/** Returns the exit code when the run audit could not be persisted. */
-async function auditOperation(
-  audit: ForgeOperationAudit,
-  response: CliForgeResponse,
+/** What a run-owned operation left on the run, and what the caller is told about it. */
+interface RunRecord {
+  /** One line per record that could not be written, or that the result could not supply. */
+  stderr: string[];
+  /** A record could not be written: the command exits 2. */
+  failed: boolean;
+  itemRecord?: CliForgeItemRecord;
+}
+
+/**
+ * What a run-owned operation leaves on the run: its audit; for a `pr.merge` on a run with an
+ * item, the merge and landing branch on that item, from the forge's answer: the applied
+ * merge's result, or a refusal's evidence of an earlier merge; and for an applied
+ * `pr.create` on a run with an item, the pull request as the item's change.
+ * Nothing here throws, because the operation has already reached the forge.
+ */
+async function recordRunFacts(
+  runId: string,
+  { response, audit }: ForgeDispatchResult,
   context: ForgeCommandContext
-): Promise<number | undefined> {
-  const runId = context.env.WORKFLOW_ID;
-  if (!runId) return undefined;
+): Promise<RunRecord> {
+  const record: RunRecord = { stderr: [], failed: false };
   try {
     await (context.dependencies.audit ?? persistAudit)(audit, runId);
-    return undefined;
   } catch {
-    // Retain the actual operation outcome on stdout. Audit failure is a
-    // separate failure and never rewrites an observed result as a refusal.
-    await writeResponse(response, context);
-    process.stderr.write(
-      `Forge operation ${context.operationId} completed but its run audit could not be persisted.\n`
+    record.failed = true;
+    record.stderr.push(
+      `Forge operation ${context.operationId} completed but its run audit could not be persisted.`
     );
-    return 2;
   }
+  if (response.ok && response.result.op === 'pr.create') {
+    await recordRunChangeFact(runId, response.result.value.pr.url, context, record);
+    return record;
+  }
+  const merge = runMergeFacts(response);
+  if (!merge) return record;
+  const { facts, merged } = merge;
+  try {
+    const recordMerge =
+      context.dependencies.recordMerge ?? (await import('./forge-merge-record')).recordRunMerge;
+    const outcome = await recordMerge(runId, facts, context.env);
+    if (outcome === 'recorded') record.itemRecord = { recorded: true, landing: 'recorded' };
+    if (outcome === 'landing_kept') record.itemRecord = { recorded: true, landing: 'kept' };
+    if (outcome === 'already_recorded')
+      record.itemRecord = { recorded: false, reason: 'already_recorded' };
+    if (outcome === 'no_merge_time') {
+      // The merge happened, so this is no failure: the caller is told, and the exit is unchanged.
+      record.itemRecord = { recorded: false, reason: 'no_merge_time' };
+      record.stderr.push(
+        `Forge operation ${context.operationId} ${merged} ${facts.change}, but the forge plugin reported no merge time, so the merge and its landing branch were not recorded on the run's item. Update the forge plugin: find its id with \`archon plugin list\`, then run \`archon plugin update <id>\`.`
+      );
+    }
+  } catch (error) {
+    record.failed = true;
+    record.itemRecord = { recorded: false, reason: 'write_failed' };
+    const reason = error instanceof Error ? error.message : String(error);
+    record.stderr.push(
+      `Forge operation ${context.operationId} ${merged} ${facts.change} but the item record could not be written: ${reason}`
+    );
+  }
+  return record;
+}
+
+/** The pull request a run's `pr.create` opened, recorded as its item's change. */
+async function recordRunChangeFact(
+  runId: string,
+  url: string,
+  context: ForgeCommandContext,
+  record: RunRecord
+): Promise<void> {
+  try {
+    const recordChange =
+      context.dependencies.recordChange ?? (await import('./forge-merge-record')).recordRunChange;
+    await recordChange(runId, url, context.env);
+  } catch (error) {
+    record.failed = true;
+    const reason = error instanceof Error ? error.message : String(error);
+    record.stderr.push(
+      `Forge operation ${context.operationId} opened ${url} but it could not be recorded as the item's change: ${reason}`
+    );
+  }
+}
+
+/**
+ * The merge a `pr.merge` answer reports, if any: the applied merge, or the earlier merge a
+ * refusal observed (by hand, or by a run that died after merging). Any other refusal,
+ * including one of a closed and unmerged pull request, reports none.
+ */
+function runMergeFacts(
+  response: ForgeResponse
+): { facts: RunMergeFacts; merged: 'merged' | 'found already merged' } | undefined {
+  if (response.ok) {
+    if (response.result.op !== 'pr.merge') return undefined;
+    const { pr, landed, merged_at } = response.result.value;
+    return {
+      merged: 'merged',
+      facts: { change: pr.url, commit: landed.commit, at: merged_at, branch: pr.base },
+    };
+  }
+  const { mutation } = response;
+  if (
+    mutation?.op !== 'pr.merge' ||
+    mutation.outcome !== 'refused' ||
+    mutation.observed?.state !== 'merged'
+  )
+    return undefined;
+  // Dispatch has checked that `observed` is the requested pull request. A plugin released
+  // before `merge.merged_at` reports no time, and nothing is recorded.
+  const { url, base } = mutation.observed;
+  return {
+    merged: 'found already merged',
+    facts: {
+      change: url,
+      commit: mutation.merge?.landed?.commit ?? null,
+      at: mutation.merge?.merged_at,
+      branch: base,
+    },
+  };
 }
 
 /**

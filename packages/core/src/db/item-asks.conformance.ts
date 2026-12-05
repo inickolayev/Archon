@@ -16,6 +16,7 @@ import { answerAttentionItem, withdrawAttentionItem } from '../operations/attent
 import { attentionQueueSource, watchSource } from '../operations/attention-queue';
 import type { RunActor } from '../operations/run-authorization';
 import type { IDatabase } from './adapters/types';
+import { replyChunk, retentionPass } from './run-event-retention.conformance';
 
 export type Harness = WorkflowStoreHarness & { db: IDatabase };
 
@@ -158,21 +159,63 @@ export function describeSqlItemAskConformance(makeHarness: () => Promise<Harness
     const harness = await makeHarness();
     try {
       const runId = await completeWithAsks(harness, [ask('Keep the flag?')]);
+      await harness.store.createWorkflowEvent(replyChunk(runId));
       // Imported here, after the harness has pointed the connection at its database.
       const { deleteWorkflowRun } = await import('./workflow-run-writes');
       await expect(deleteWorkflowRun(runId)).rejects.toThrow('open ask(s)');
-      await harness.backdate(runId, { started_at: new Date('2020-01-01T00:00:00Z') });
+      await harness.backdate(runId, {
+        started_at: new Date('2020-01-01T00:00:00Z'),
+        completed_at: new Date('2020-01-01T00:00:00Z'),
+      });
       await harness.db.query(
         'UPDATE remote_agent_workflow_runs SET active_phase_started_at = NULL WHERE id = $1',
         [runId]
       );
-      expect(await harness.store.deleteOldWorkflowRuns(1)).toEqual({ count: 0 });
+      expect((await harness.store.deleteOldWorkflowRuns(1)).runs).toEqual([]);
+      // Run-file retention keeps its files for the same reason, and names it first, ahead of
+      // a sub-run that has not ended.
+      const child = await harness.store.createWorkflowRun({
+        workflow_name: 'child',
+        user_message: '',
+        parent_run_id: runId,
+      });
+      expect(await harness.store.listRunFilesRetention(1)).toEqual({
+        eligible: [],
+        kept: [{ run: expect.objectContaining({ id: runId }), reason: 'open_asks_or_waits' }],
+      });
+      // With the sub-run ended, the open ask is all that keeps the claim from the run.
+      await harness.store.cancelWorkflowRun(child.id);
+      expect((await harness.store.retireRunFiles([runId], 1)).runIds).toEqual([]);
+      // And event retention keeps every event of it.
+      expect(await harness.store.countRunEventsPastRetention(1)).toEqual({
+        kind: 'events',
+        events: 0,
+      });
+      expect(await retentionPass(harness.store, 1)).not.toContain(1);
       // Still answerable by its run's rule, and once closed the run deletes as before.
       const [ref] = await openRefs(harness);
       expect(
         await withdrawAttentionItem(itemDeps(harness), ref ?? '', operator, 'cli')
       ).toMatchObject({ kind: 'withdrawn', settled: true });
-      expect(await harness.store.deleteOldWorkflowRuns(1)).toEqual({ count: 1 });
+      // Once closed, retention removes its provider event, and the item reads its asks and
+      // their answers as before.
+      const source = attentionQueueSource(harness.store, {
+        findLatestByCodebaseAndWorkingPath: async () => null,
+      });
+      const itemId = (await harness.store.getWorkflowRun(runId))?.item_id ?? '';
+      const before = {
+        item: await readItemOfRun(source, runId),
+        asks: await harness.store.listItemAsks(itemId),
+      };
+      expect(before.asks).toHaveLength(1);
+      expect(await retentionPass(harness.store, 1)).toContain(1);
+      expect({
+        item: await readItemOfRun(source, runId),
+        asks: await harness.store.listItemAsks(itemId),
+      }).toEqual(before);
+      expect((await harness.store.deleteOldWorkflowRuns(1)).runs.map(run => run.id)).toEqual([
+        runId,
+      ]);
       expect(await harness.store.getWorkflowRun(runId)).toBeNull();
     } finally {
       await harness.close();
@@ -237,7 +280,9 @@ export function describeSqlItemAskConformance(makeHarness: () => Promise<Harness
         'UPDATE remote_agent_workflow_runs SET active_phase_started_at = NULL WHERE id = $1',
         [swept]
       );
-      expect(await harness.store.deleteOldWorkflowRuns(1)).toEqual({ count: 1 });
+      expect((await harness.store.deleteOldWorkflowRuns(1)).runs.map(run => run.id)).toEqual([
+        swept,
+      ]);
       expect(await harness.store.getWorkflowRun(kept)).toBeNull();
       expect(await harness.store.getWorkflowRun(swept)).toBeNull();
 
@@ -283,6 +328,28 @@ export function describeSqlItemAskConformance(makeHarness: () => Promise<Harness
         { closed_as: 'replaced', replaced_by_run_id: second },
       ]);
       expect(await settledEvents(harness, first)).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('an ask may leave no recommendation: accepting one is refused and an option answers it', async () => {
+    const harness = await makeHarness();
+    try {
+      await completeWithAsks(harness, [{ ...ask('Which way?'), recommendation: null }]);
+      const [item] = await openAskItems(harness.store);
+      if (item === undefined || !('ref' in item)) throw new Error('Expected one readable ask');
+      expect('recommendation' in item).toBe(false);
+      const deps = itemDeps(harness);
+      await expect(
+        answerAttentionItem(deps, item.ref, { recommended: true }, operator, 'cli')
+      ).rejects.toThrow(
+        `Ask ${item.ref} has no recommendation to accept. Choose one of its options.`
+      );
+      expect(await openRefs(harness)).toEqual([item.ref]);
+      expect(
+        await answerAttentionItem(deps, item.ref, { choose: ['drop'] }, operator, 'cli')
+      ).toMatchObject({ kind: 'ask_answered', settled: true });
     } finally {
       await harness.close();
     }

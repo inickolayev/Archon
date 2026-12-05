@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import type {
   AgentSession,
   AgentSessionEvent,
@@ -6,7 +6,7 @@ import type {
 } from '@earendil-works/pi-coding-agent';
 import type { StopReason, Usage } from '@earendil-works/pi-ai';
 
-import type { ProviderStopReason } from '@archon/provider-contract';
+import type { ProviderFailureClass, ProviderStopReason } from '@archon/provider-contract';
 
 import type { MessageChunk, ResultChunk } from '../../types';
 import {
@@ -245,14 +245,47 @@ describe('buildResultChunk', () => {
     }
   });
 
-  // Pi has no typed error taxonomy: a failure is `unknown` whatever its words say,
-  // and the words are kept as evidence.
+  // Pi gives the bridge no typed error, so the class comes from the HTTP status pi-ai's
+  // `formatProviderError` writes at the start of the message: bare (`<status>: <body>`, or
+  // the openai SDK's `<status> <text>`) or behind a provider label (`<label> (<status>): …`).
+  // The vendor's words stay evidence.
   test.each([
-    ['429 Too Many Requests: rate limit exceeded'],
+    ['429: {"message":"slow down","type":"probe_error"}', 'rate_limited'],
+    ['429 status code (no body)', 'rate_limited'],
+    ['401 Unauthorized: invalid x-api-key', 'auth'],
+    ['retryprov API error (429): {"error":{"message":"slow down"}}', 'rate_limited'],
+    ['Azure OpenAI API error (403): forbidden', 'auth'],
+    ['llama.cpp error (502): bad gateway', 'transient'],
+  ] as [string, ProviderFailureClass][])(
+    'an errored turn "%s" is classified from its leading status',
+    (errorMessage, expected) => {
+      const chunk = buildResultChunk([
+        { role: 'assistant', usage, stopReason: 'error', errorMessage, content: [] },
+      ]);
+      expect(chunk.failure).toEqual({ class: expected, evidence: errorMessage });
+    }
+  );
+
+  // Only the status decides; a body whose words suggest another class does not move it.
+  test('a 503 whose body reads like capacity or a rate limit is still transient', () => {
+    const errorMessage = '503: {"error":{"message":"model is overloaded, rate limit exceeded"}}';
+    const chunk = buildResultChunk([
+      { role: 'assistant', usage, stopReason: 'error', errorMessage, content: [] },
+    ]);
+    expect(chunk.failure).toEqual({ class: 'transient', evidence: errorMessage });
+  });
+
+  // No status where the SDK writes one: the turn stays `unknown`. A status later in the
+  // text is never read.
+  test.each([
     ['Selected model is at capacity'],
-    ['401 Unauthorized: invalid x-api-key'],
     ["400 invalid_request_error: You're out of extra usage"],
-  ])('an errored turn "%s" reports an unknown failure with the vendor text', errorMessage => {
+    ['Connection error.'],
+    ['provider said 429 later in the sentence'],
+    ['OpenAI API error: upstream said (429): slow down'],
+    ['5021 is not a status'],
+    ['2024-06-01T00:00:00Z request expired'],
+  ])('an errored turn "%s" stays unknown', errorMessage => {
     const chunk = buildResultChunk([
       { role: 'assistant', usage, stopReason: 'error', errorMessage, content: [] },
     ]);
@@ -817,7 +850,8 @@ describe('bridgeSession cleanup', () => {
     expect(disposeCount).toBe(1);
   });
 
-  // A wedged session answers abort() with nothing: prompt() never settles, no event arrives.
+  // A wedged session answers abort() with nothing: prompt() never settles, no event
+  // arrives, and abort(), which waits for the session to go idle, never resolves.
   test('an aborted caller on a session that ignores abort still ends and disposes it', async () => {
     let disposeCount = 0;
     const session = {
@@ -827,16 +861,23 @@ describe('bridgeSession cleanup', () => {
         disposeCount++;
       },
       subscribe: () => () => {},
-      abort: async () => {},
+      abort: () => new Promise<void>(() => undefined),
     } as unknown as AgentSession;
     const controller = new AbortController();
+    jest.useFakeTimers();
+    try {
+      const pending = bridgeSession(session, 'prompt', controller.signal).next();
+      pending.catch(() => undefined);
+      controller.abort();
+      // Teardown waits a bounded time for the abort; let it start waiting, then run out.
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      jest.advanceTimersByTime(60_000);
 
-    const pending = bridgeSession(session, 'prompt', controller.signal).next();
-    controller.abort();
-    const stuck = new Promise<'stuck'>(resolve => setTimeout(() => resolve('stuck'), 1000));
-
-    await expect(Promise.race([pending, stuck])).rejects.toThrow('Query aborted');
-    expect(disposeCount).toBe(1);
+      await expect(pending).rejects.toThrow('Query aborted');
+      expect(disposeCount).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('a caller aborted before the bridge starts never sends the prompt', async () => {

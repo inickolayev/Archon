@@ -61,9 +61,15 @@ import {
   createTelegramAttentionDestination,
   type TelegramNoticeSender,
 } from './adapters/telegram-attention';
-import { loadWebhookSourcePlugins } from './services/webhook-source-plugins';
+import {
+  createItemWaitObserver,
+  loadWebhookSourcePlugins,
+} from '@archon/core/workflows/source-plugins';
+import { hostSourceForgeReader } from '@archon/adapters/forge/source-forge-reader';
+import { bundledSourcePlugins } from '@archon/adapters/sources/bundled';
 import { createServerResourceStartHost } from './services/resource-start-hosting';
 import { createSqlWorkflowHost } from '@archon/core/workflows/sql-host';
+import { defaultTriggerHost, type TriggerHost } from '@archon/core/workflows/trigger-host';
 import { createWorkflowStore } from '@archon/core/workflows/store-adapter';
 import {
   startWorkflowContinuationScheduler,
@@ -250,7 +256,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   const app = new OpenAPIHono({ defaultHook: validationErrorHook });
   const port = opts.port ?? (await getPort());
   const resourceStarts = await createResourceStarts();
-  registerServerRoutes(app, {
+  const api = registerServerRoutes(app, {
     webAdapter: web.adapter,
     lockManager,
     activePlatforms: registry.activePlatforms,
@@ -289,10 +295,12 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   startWorkflowContinuationScheduler(
     createSqlWorkflowHost(),
     run => workflowResumeTargetForRun(run, registry.workflowPlatforms),
-    resourceStarts.requestDrain
+    () => {
+      resourceStarts.requestDrain();
+      resourceStarts.observeWaits?.();
+    }
   );
-  if (resourceStarts.hostId)
-    getLog().info({ hostId: resourceStarts.hostId }, 'resource_start_host_enabled');
+  getLog().info(resourceStarts.triggerHost, 'resource_start_host_enabled');
 
   const shutdown = createShutdown({ web, dashboard, chat, tracker, adapters, telegram });
   process.once('SIGINT', shutdown);
@@ -312,6 +320,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   getLog().info({ activePlatforms: registry.activePlatforms, port }, 'server_ready');
 
   // Non-blocking: warn at startup if gh CLI auth is unavailable
+  // Non-blocking: discover each project's workflows once, so the first board is not the one
+  // that pays for it. It never throws.
+  void api.warmPackDiscovery();
+
   checkGhAuth().catch((err: unknown) => {
     getLog().debug({ err }, 'gh_auth.check_unexpected_error');
   });
@@ -563,24 +575,50 @@ async function startChatHosting(
 
 async function createResourceStarts(): Promise<{
   webhookSources: Awaited<ReturnType<typeof loadWebhookSourcePlugins>> | undefined;
-  hostId: string | undefined;
-  requestDrain: (() => void) | undefined;
+  triggerHost: TriggerHost;
+  requestDrain: () => void;
+  observeWaits: (() => void) | undefined;
 }> {
   const workflowHost = createSqlWorkflowHost();
   const webhookSourcesConfigPath = process.env.ARCHON_WEBHOOK_SOURCES;
   const webhookSources = webhookSourcesConfigPath
-    ? await loadWebhookSourcePlugins(webhookSourcesConfigPath, {
-        acceptReceipt: input => workflowHost.deps.store.acceptStartReceipt(input),
-        isKnownUser: async id => (await workflowHost.records.users.getUserById(id)) !== null,
-        hasDeliveryReceipt: (sourceInstanceId, deliveryId) =>
-          workflowHost.deps.store.hasStartReceiptForDelivery(sourceInstanceId, deliveryId),
-      })
+    ? await loadWebhookSourcePlugins(
+        webhookSourcesConfigPath,
+        {
+          acceptReceipt: input => workflowHost.deps.store.acceptStartReceipt(input),
+          isKnownUser: async id => (await workflowHost.records.users.getUserById(id)) !== null,
+          hasDeliveryReceipt: (sourceInstanceId, deliveryId) =>
+            workflowHost.deps.store.hasStartReceiptForDelivery(sourceInstanceId, deliveryId),
+          getReceipt: id => workflowHost.deps.store.getStartReceipt(id),
+        },
+        { bundled: bundledSourcePlugins }
+      )
     : undefined;
-  // Explicit only: bindings choose their execution host, so the server never guesses one.
-  const hostId = process.env.ARCHON_TRIGGER_HOST?.trim();
-  const host = hostId ? createServerResourceStartHost(hostId, workflowHost) : undefined;
-  const requestDrain = host ? (): void => void host.requestDrain() : undefined;
-  return { webhookSources, hostId, requestDrain };
+  // The host `pack bindings` writes for by default, so a default setup's starts run here.
+  const triggerHost = defaultTriggerHost();
+  const host = createServerResourceStartHost(triggerHost.hostId, workflowHost);
+  const requestDrain = (): void => void host.requestDrain();
+  const observer =
+    webhookSources &&
+    createItemWaitObserver({
+      sources: webhookSources,
+      store: workflowHost.deps.store,
+      forge: hostSourceForgeReader(),
+    });
+  for (const source of observer?.observing ?? []) getLog().info(source, 'webhook_source_observing');
+  // Runs on the continuation tick; the observer keeps each source's interval itself.
+  const observeWaits = observer
+    ? (): void =>
+        void observer
+          .pass(new Date())
+          .then(reports => {
+            if (reports.some(report => report.receipts.length > 0)) requestDrain();
+          })
+          .catch((error: unknown) => {
+            getLog().error({ err: error }, 'source_observe_failed');
+          })
+    : undefined;
+  return { webhookSources, triggerHost, requestDrain, observeWaits };
 }
 
 const isLoopbackHost = (hostname: string): boolean =>

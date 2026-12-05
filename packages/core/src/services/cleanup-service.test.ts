@@ -7,13 +7,13 @@ import type { Conversation } from '../types';
 import {
   runScheduledCleanup,
   startCleanupScheduler,
+  stopCleanupScheduler,
   getWorktreeStatusBreakdown,
   cleanupStaleWorktrees,
   onConversationClosed,
   cleanupContainerEnvironments,
   SESSION_RETENTION_DAYS,
 } from './cleanup-service';
-import { cleanupMergedWorktrees } from './cleanup/merged-sweep';
 import { removeEnvironment } from './cleanup/remove-environment';
 import {
   RETAINING_PLATFORM,
@@ -58,10 +58,12 @@ import {
   mockDeactivateSession,
   mockDeleteOldSessions,
   mockLoadRepoConfig,
+  mockRunConfiguredRetention,
   storeHolds,
   scheduledSweepFinds,
   selectedEnvironment,
   resetCleanupMocks,
+  sweepMerged,
 } from './cleanup/test-harness';
 
 beforeEach(resetCleanupMocks);
@@ -153,6 +155,38 @@ describe('runScheduledCleanup', () => {
       sessionsDeleted: 0,
       releasedFailedRuns: [],
     });
+  });
+
+  test('runs the run-file retention pass with the configured window and reports it', async () => {
+    const retention = {
+      days: 14,
+      applied: true,
+      projects: [
+        {
+          root: '/home/.archon/workspaces/o/r',
+          runs: 2,
+          bytes: 6_000_000,
+          byKind: { artifacts: 6_000_000, logs: 0, source: 0 },
+          sourceEntries: [],
+        },
+      ],
+      kept: [],
+      failed: [],
+      unlocated: [],
+      events: { removed: 0 },
+    };
+    mockRunConfiguredRetention.mockResolvedValue(retention);
+    const report = await runScheduledCleanup();
+    expect(mockRunConfiguredRetention).toHaveBeenCalledTimes(1);
+    expect(report.retention).toEqual(retention);
+    expect(report.errors).toEqual([]);
+  });
+
+  test('a retention pass that fails is reported under its id', async () => {
+    mockRunConfiguredRetention.mockRejectedValue(new Error('store down'));
+    const report = await runScheduledCleanup();
+    expect(report.errors).toEqual([{ id: 'retention', error: 'store down' }]);
+    expect(report.retention).toBeUndefined();
   });
 
   test.each(['github', RETAINING_PLATFORM])(
@@ -803,6 +837,30 @@ describe('cleanup environment configuration', () => {
 });
 
 describe('startCleanupScheduler', () => {
+  test('runs a retention pass at startup and again on each tick, without operator action', async () => {
+    const interval = spyOn(globalThis, 'setInterval');
+    try {
+      // The cycle is fired and forgotten; wait for its pass to be asked for.
+      const passes = async (count: number): Promise<number> => {
+        for (
+          let turn = 0;
+          turn < 100 && mockRunConfiguredRetention.mock.calls.length < count;
+          turn++
+        )
+          await new Promise(resolve => setImmediate(resolve));
+        return mockRunConfiguredRetention.mock.calls.length;
+      };
+      startCleanupScheduler();
+      const tick = interval.mock.calls.at(-1)?.[0] as () => void;
+      expect(await passes(1)).toBe(1);
+      tick();
+      expect(await passes(2)).toBe(2);
+    } finally {
+      stopCleanupScheduler();
+      interval.mockRestore();
+    }
+  });
+
   test('refuses to start without configured platform policies', () => {
     clearPlatformPolicies();
     expect(() => startCleanupScheduler()).toThrow('Platform policies are not configured');
@@ -1232,7 +1290,7 @@ describe('cleanup after a chat plugin is removed', () => {
     mockListByCodebase.mockResolvedValue([env]);
     const reason = UNKNOWN_PLATFORM_REASON;
     const stale = await cleanupStaleWorktrees('codebase-1', '/workspace/repo');
-    const merged = await cleanupMergedWorktrees('codebase-1', '/workspace/repo');
+    const merged = await sweepMerged('codebase-1', '/workspace/repo');
     const breakdown = await getWorktreeStatusBreakdown('codebase-1', '/workspace/repo');
     expect(stale).toEqual({
       errors: [],
@@ -1275,7 +1333,7 @@ describe('worktree cleanup provider ownership', () => {
     const env = makeEnvironment({ provider: 'container', branch_name: '' });
     mockListByCodebase.mockResolvedValue([env]);
     mockListByCodebaseWithAge.mockResolvedValue([{ ...env, days_since_activity: 30 }]);
-    expect((await cleanupMergedWorktrees('cb', '/repo')).removed).toEqual([]);
+    expect((await sweepMerged('cb', '/repo')).removed).toEqual([]);
     expect((await cleanupStaleWorktrees('cb', '/repo')).removed).toEqual([]);
     expect((await getWorktreeStatusBreakdown('cb', '/repo')).total).toBe(0);
     expect(mockGetPrState).not.toHaveBeenCalled();
@@ -1312,7 +1370,7 @@ describe('failed-run lock release', () => {
     mockGetPrState.mockResolvedValue(prAt('MERGED'));
     releasedByTheSweep();
 
-    const result = await cleanupMergedWorktrees('codebase-123', '/workspace/repo');
+    const result = await sweepMerged('codebase-123', '/workspace/repo');
 
     expect(result.removed).toEqual(['settled']);
     expect(result.releasedFailedRuns).toEqual([
@@ -1526,7 +1584,7 @@ describe('failed-run lock release', () => {
     mockListByCodebase.mockResolvedValue([makeEnvironment({ branch_name: 'paused' })]);
     mockGetPrState.mockResolvedValue(prAt('MERGED'));
 
-    const merged = await cleanupMergedWorktrees('codebase-123', '/workspace/repo');
+    const merged = await sweepMerged('codebase-123', '/workspace/repo');
     mockGetPrState.mockResolvedValue(NO_PR);
     const report = await runScheduledCleanup();
 

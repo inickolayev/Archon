@@ -2,12 +2,14 @@
  * SQLite adapter using bun:sqlite
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Database, SQLiteError, type SQLQueryBindings } from 'bun:sqlite';
+import { Database, SQLiteError, constants, type SQLQueryBindings } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { pathToFileURL } from 'node:url';
 import type { IDatabase, QueryResult, SqlDialect } from './types';
 import { createLogger } from '@archon/paths';
 import { APP_VERSION } from '../schema-version';
+import { DatabaseSchemaNotCurrentError } from './read-only';
 import {
   isSqliteSchemaCurrent,
   recordSqliteSchemaFingerprint,
@@ -16,6 +18,7 @@ import {
 import { migrateColumns } from './sqlite-migrations';
 import { prepareAll, prepareGet } from './sqlite-statements';
 import { isSqliteBusy, retryWhileBusy, retryWhileBusySync } from './sqlite-busy';
+import { configureConnection } from './sqlite-connection';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -63,7 +66,38 @@ export class SqliteAdapter implements IDatabase {
     SqliteAdapter.prototype.createSchema,
   ]);
 
-  constructor(dbPath: string) {
+  /**
+   * With `readOnly`, the file must exist and be at this build's schema: no data is created,
+   * migrated or written, and SQLite itself refuses a write on the connection. In WAL mode
+   * the reader takes no lock a writer waits on. Like any reader of a WAL database it uses
+   * the `-shm` shared-memory index, which it may update, or create beside a `-wal` that has
+   * none; the index holds no data.
+   */
+  constructor(dbPath: string, { readOnly = false }: { readOnly?: boolean } = {}) {
+    if (readOnly) {
+      // A reader of a WAL database needs its `-shm` index, which a read-only connection
+      // cannot create. With no `-wal`, every committed page is in the main file (no writer
+      // has it open), so it is read as immutable: SQLite then creates and locks nothing. A
+      // writer that opens it meanwhile writes to a WAL this reader does not see.
+      // SQLITE_OPEN_URI: a build without URI filenames compiled in (Bun's on Linux) would
+      // otherwise take the URI as a literal file name.
+      this.db = existsSync(`${dbPath}-wal`)
+        ? new Database(dbPath, { readonly: true })
+        : new Database(
+            `${pathToFileURL(dbPath).href}?immutable=1`,
+            constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI
+          );
+      this.db.run('PRAGMA busy_timeout = 5000');
+      try {
+        const digest = SqliteAdapter.schemaDigest;
+        if (!this.db.transaction(() => isSqliteSchemaCurrent(this.db, digest)).deferred())
+          throw new DatabaseSchemaNotCurrentError(dbPath);
+      } catch (error) {
+        this.db.close();
+        throw error;
+      }
+      return;
+    }
     // Ensure directory exists
     const dir = dirname(dbPath);
     if (!existsSync(dir)) {
@@ -71,16 +105,7 @@ export class SqliteAdapter implements IDatabase {
     }
 
     this.db = new Database(dbPath);
-
-    // Set this before WAL initialization: opening two CLI processes can make
-    // `journal_mode = WAL` itself contend on the database header.
-    this.db.run('PRAGMA busy_timeout = 5000');
-
-    // Enable WAL mode for better concurrent performance
-    retryWhileBusySync(() => this.db.run('PRAGMA journal_mode = WAL'));
-
-    // Enable foreign keys
-    this.db.run('PRAGMA foreign_keys = ON');
+    configureConnection(this.db);
 
     // Initialize schema if needed
     try {
@@ -569,7 +594,8 @@ export class SqliteAdapter implements IDatabase {
         output_root TEXT,
         checkout_baseline TEXT,
         item_id TEXT REFERENCES remote_agent_items(id),
-        completed_outcome TEXT
+        completed_outcome TEXT,
+        files_retired_at TEXT
       );
 
       -- The durable thing runs are about; see migrations/000_combined.sql.
@@ -578,6 +604,9 @@ export class SqliteAdapter implements IDatabase {
         project_key TEXT NOT NULL,
         key TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        title TEXT,
+        moved_on_at TEXT,
+        moved_on_tie INTEGER,
         UNIQUE(project_key, key)
       );
 
@@ -599,6 +628,29 @@ export class SqliteAdapter implements IDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_item_rulings_item_id ON remote_agent_item_rulings(item_id);
 
+      -- Ends of an item, append-only; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_item_ends (
+        -- Recording order; timestamps tie and the id is random.
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+        item_id TEXT NOT NULL REFERENCES remote_agent_items(id),
+        reason TEXT NOT NULL,
+        by_declared TEXT,
+        by_user_id TEXT,
+        via TEXT NOT NULL,
+        from_run_id TEXT,
+        from_node_path TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_ends_item_id ON remote_agent_item_ends(item_id);
+      -- The runs an end saw on its item; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_item_end_runs (
+        end_id TEXT NOT NULL REFERENCES remote_agent_item_ends(id),
+        run_id TEXT NOT NULL,
+        execution_claim TEXT,
+        PRIMARY KEY (end_id, run_id)
+      );
+
       -- An item's merged fact, recorded once; see migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_item_merges (
         item_id TEXT PRIMARY KEY REFERENCES remote_agent_items(id),
@@ -617,6 +669,18 @@ export class SqliteAdapter implements IDatabase {
         from_run_id TEXT,
         from_node_path TEXT,
         recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      -- An item's change, such as its pull request URL; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_item_changes (
+        item_id TEXT PRIMARY KEY REFERENCES remote_agent_items(id),
+        change TEXT NOT NULL,
+        from_run_id TEXT,
+        from_node_path TEXT,
+        recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      -- An item's own priority; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_item_priorities (
+        item_id TEXT PRIMARY KEY REFERENCES remote_agent_items(id)
       );
       -- An item tracker destination's activation and pass holder; see migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_item_tracker_destinations (
@@ -676,6 +740,16 @@ export class SqliteAdapter implements IDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_item_asks_open ON remote_agent_item_asks(item_id, workflow_name) WHERE closed_as IS NULL;
       CREATE INDEX IF NOT EXISTS idx_item_asks_run_id ON remote_agent_item_asks(run_id);
+      -- Start-limit resets; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_start_limit_resets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id TEXT NOT NULL REFERENCES remote_agent_items(id),
+        workflow_name TEXT NOT NULL,
+        reset_at TEXT NOT NULL,
+        after_position INTEGER NOT NULL,
+        queued_ids TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_start_limit_resets_item ON remote_agent_start_limit_resets(item_id, workflow_name);
       -- Waits a completed run left on its item; see migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_item_waits (
         id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
@@ -691,7 +765,9 @@ export class SqliteAdapter implements IDatabase {
         closed_at TEXT,
         met_by_receipt_id TEXT,
         met_by_binding_id TEXT,
-        replaced_by_run_id TEXT
+        replaced_by_run_id TEXT,
+        subject_kind TEXT,
+        subject_number INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_item_waits_open ON remote_agent_item_waits(workflow_name, event, about) WHERE closed_as IS NULL;
       CREATE INDEX IF NOT EXISTS idx_item_waits_run_id ON remote_agent_item_waits(run_id);
@@ -738,10 +814,14 @@ export class SqliteAdapter implements IDatabase {
         event_input_names TEXT,
         item_key TEXT,
         checkout_from TEXT,
+        start_limit TEXT,
+        grants_limit TEXT,
         preparation_status TEXT NOT NULL CHECK (preparation_status IN ('pending', 'preparing', 'failed', 'rejected', 'unmatched', 'complete')),
         preparation_owner TEXT,
+        preparation_process TEXT,
         preparation_error TEXT,
         forge_refusal TEXT,
+        refusal TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (receipt_id, binding_id)
@@ -776,6 +856,8 @@ export class SqliteAdapter implements IDatabase {
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         admitted_at TEXT,
         item_id TEXT REFERENCES remote_agent_items(id),
+        start_limit TEXT,
+        grants_limit TEXT,
         FOREIGN KEY (receipt_id, binding_id) REFERENCES remote_agent_start_receipt_bindings(receipt_id, binding_id) ON DELETE SET NULL
       );
 

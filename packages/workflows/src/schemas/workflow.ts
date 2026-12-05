@@ -18,7 +18,9 @@ import { jsonValueSchema } from '../output-ref';
 import { workflowResourceSchema } from './resource-name';
 import { rejectRetiredThinking, type EffortLevel } from './effort';
 import { modelRefSchema, type WorkflowModelRef } from './model-binding';
-import type { WorkflowPack } from './pack-settings';
+import type { WorkflowPackMember } from './pack-settings';
+import { declaredAskOptionsSchema } from './ask-option';
+import { workflowDisplaySchema } from './display';
 
 // ---------------------------------------------------------------------------
 // Shared enum schemas
@@ -258,10 +260,17 @@ export const workflowBaseSchema = z.object({
    * sub-run child. Selecting by id (not text) works for every node type,
    * including a non-sink node.
    *
-   * Authored as `returns: <id>` or `returns: { node: <id>, outcome?: <field>, asks?: <field>, waits?: <field> }`. The
+   * Authored as `returns: <id>` or `returns: { node: <id>, outcome?: <field>, asks?: <field>, waits?: <field>, ends?: [<outcome>], summary?: <field> }`. The
    * loader keeps the node id here and the rest of the declaration in `result`.
    */
   returns: z.string().min(1).optional(),
+  /**
+   * The workflow's runs act on an item without being steps of it: an advice stage, a
+   * shadow judgment, a drain, a check after a merge. Their endings never stop, end or move
+   * the item, and the rules that read an item's last step read past them, so a stop stays
+   * listed and an end keeps holding. Recorded on each run when it is created.
+   */
+  observes: z.boolean().optional(),
   /**
    * Marks the workflow deprecated (#2781): run-start surfaces announce removal
    * in an upcoming release with a switch/copy escape hatch, while it keeps
@@ -269,6 +278,12 @@ export const workflowBaseSchema = z.object({
    * Bundled defaults carry it during a deprecation window.
    */
   deprecated: workflowDeprecationSchema.optional(),
+  /**
+   * The workflow's words for a person, and its outcomes' (`display.ts`), served by the pack
+   * graph. Never read by the executor. Parsed by the loader, which refuses an unknown key
+   * and an outcome the workflow does not declare.
+   */
+  display: workflowDisplaySchema.optional(),
 });
 
 export type WorkflowBase = z.infer<typeof workflowBaseSchema>;
@@ -297,12 +312,34 @@ export const workflowResultContractSchema = z.strictObject({
    */
   asks: z.string().min(1).optional(),
   /**
+   * The one set of options every ask of the workflow offers, with `asks`. An answer's option
+   * id routes what starts next, so the workflow owns the ids, what each does and what it
+   * costs; the model writes no options and recommends a declared id or none
+   * (`schemas/item-ask.ts`). Without it, each ask carries the options the model wrote.
+   */
+  options: declaredAskOptionsSchema.optional(),
+  /**
    * A property of the returns node's output that holds what the run's item now waits for
    * outside Archon. The engine defines its schema (`schemas/item-wait.ts`) and adds it to
    * the node's `output_format`; the waits a completed top-level run leaves open on its item
    * in the write that completes it. A workflow that declares it runs on an item.
    */
   waits: z.string().min(1).optional(),
+  /**
+   * The outcomes that finish the run's item: each one of the values `outcome` can take (the
+   * enum's values, or `succeeded`/`failed` for a boolean). A top-level run on an item that
+   * completes with one records an end on the item in the write that completes it, the same
+   * end `archon workflow end` records, whatever it starts and even when it leaves an ask or a
+   * wait (`itemFate`).
+   */
+  ends: z.array(z.string().min(1)).min(1).optional(),
+  /**
+   * A string property of the returns node's output, as one line: the attention queue shows
+   * it when the run's item stops (its ending started no step, left no ask or wait and ended
+   * nothing), and an end the run records gives it as its reason. Declared, never read from
+   * a property by its name.
+   */
+  summary: z.string().min(1).optional(),
 });
 
 export type WorkflowResultContract = z.infer<typeof workflowResultContractSchema>;
@@ -329,7 +366,7 @@ export const workflowDefinitionSchema = z.preprocess(
  */
 export type WorkflowDefinition = z.infer<typeof workflowDefinitionSchema> & {
   prompt?: never;
-  pack?: WorkflowPack;
+  pack?: WorkflowPackMember;
 };
 
 /** Static execution plan attached after include expansion and graph validation. */
@@ -400,7 +437,7 @@ export const KNOWN_WORKFLOW_NESTED_KEYS: ReadonlyMap<string, NestedKeySpec> = ne
   ['deprecated', { kind: 'object', keys: new Set(Object.keys(workflowDeprecationSchema.shape)) }],
   // First `record` entry in this map: `inputs` is a record of input-name → spec,
   // so unknown keys under an individual spec (e.g. `inputs.diff.typo`) warn.
-  // `returns` is parsed by the loader, which refuses an unknown key in its object form.
+  // `returns` and `display` are parsed by the loader, which refuses an unknown key in either.
   [
     'inputs',
     {

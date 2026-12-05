@@ -157,6 +157,18 @@ const sqliteMigrations: readonly Migration[] = [
   {
     kind: 'tolerated',
     scope: 'schema',
+    failureEvent: 'db.sqlite_migration_start_limit_columns_failed',
+    apply: addStartLimitColumns,
+  },
+  {
+    kind: 'tolerated',
+    scope: 'schema',
+    failureEvent: 'db.sqlite_migration_start_overrides_column_failed',
+    apply: addStartOverridesColumn,
+  },
+  {
+    kind: 'tolerated',
+    scope: 'schema',
     failureEvent: 'db.sqlite_migration_completed_outcome_column_failed',
     apply: addCompletedOutcomeColumn,
   },
@@ -171,6 +183,18 @@ const sqliteMigrations: readonly Migration[] = [
     scope: 'schema',
     failureEvent: 'db.sqlite_migration_node_session_model_column_failed',
     apply: addNodeSessionModelColumn,
+  },
+  {
+    kind: 'tolerated',
+    scope: 'schema',
+    failureEvent: 'db.sqlite_migration_item_wait_subject_columns_failed',
+    apply: addItemWaitSubjectColumns,
+  },
+  {
+    kind: 'tolerated',
+    scope: 'schema',
+    failureEvent: 'db.sqlite_migration_files_retired_at_column_failed',
+    apply: addFilesRetiredAtColumn,
   },
   { kind: 'required', scope: 'schema', apply: alignEventArchiveColumns },
 ];
@@ -299,6 +323,14 @@ function addWorkflowRunColumns(db: Database): void {
   );
   db.run(
     'CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent_conv ON remote_agent_workflow_runs(parent_conversation_id)'
+  );
+  // The dashboard lists one codebase's runs newest first and counts them by status: this pair
+  // turns the listing's scan into a search and lets the counts read one index alone.
+  db.run(
+    'CREATE INDEX IF NOT EXISTS idx_workflow_runs_codebase_started ON remote_agent_workflow_runs(codebase_id, started_at)'
+  );
+  db.run(
+    'CREATE INDEX IF NOT EXISTS idx_workflow_runs_codebase_status ON remote_agent_workflow_runs(codebase_id, status)'
   );
 }
 
@@ -475,10 +507,40 @@ function addReceiptBindingColumns(db: Database): void {
   if (!columns.has('forge_refusal')) {
     db.run('ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN forge_refusal TEXT');
   }
+  if (!columns.has('preparation_process')) {
+    db.run('ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN preparation_process TEXT');
+  }
+  if (!columns.has('refusal')) {
+    db.run('ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN refusal TEXT');
+  }
+}
+
+// A binding's start limit and the limit it grants, beside the intent for the same reason,
+// and what each start request counted under or granted; see migrations/000_combined.sql.
+function addStartLimitColumns(db: Database): void {
+  const bindings = columnNames(db, 'remote_agent_start_receipt_bindings');
+  for (const column of ['start_limit', 'grants_limit'])
+    if (!bindings.has(column))
+      db.run(`ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN ${column} TEXT`);
+  const requests = columnNames(db, 'remote_agent_resource_start_requests');
+  for (const column of ['start_limit', 'grants_limit'])
+    if (!requests.has(column))
+      db.run(`ALTER TABLE remote_agent_resource_start_requests ADD COLUMN ${column} TEXT`);
+}
+
+// A fire's `--config` and `--model` for its starts, beside the intent for the same reason:
+// an older binary parses `intent` strictly and would refuse a key it does not know.
+function addStartOverridesColumn(db: Database): void {
+  if (!columnNames(db, 'remote_agent_start_receipt_bindings').has('start_overrides')) {
+    db.run('ALTER TABLE remote_agent_start_receipt_bindings ADD COLUMN start_overrides TEXT');
+  }
 }
 
 // A receipt records the key a start named; its start request and the run point at the item.
 function addItemColumns(db: Database): void {
+  if (!columnNames(db, 'remote_agent_items').has('title')) {
+    db.run('ALTER TABLE remote_agent_items ADD COLUMN title TEXT');
+  }
   if (!columnNames(db, 'remote_agent_start_receipts').has('item_key')) {
     db.run('ALTER TABLE remote_agent_start_receipts ADD COLUMN item_key TEXT');
   }
@@ -491,6 +553,13 @@ function addItemColumns(db: Database): void {
     db.run(
       'ALTER TABLE remote_agent_workflow_runs ADD COLUMN item_id TEXT REFERENCES remote_agent_items(id)'
     );
+  }
+  // The run order's tie-break on SQLite is the rowid; see migrations/000_combined.sql.
+  if (!columnNames(db, 'remote_agent_items').has('moved_on_at')) {
+    db.run('ALTER TABLE remote_agent_items ADD COLUMN moved_on_at TEXT');
+  }
+  if (!columnNames(db, 'remote_agent_items').has('moved_on_tie')) {
+    db.run('ALTER TABLE remote_agent_items ADD COLUMN moved_on_tie INTEGER');
   }
   db.run(
     'CREATE INDEX IF NOT EXISTS idx_workflow_runs_item ON remote_agent_workflow_runs(item_id) WHERE item_id IS NOT NULL'
@@ -511,6 +580,13 @@ function addCompletedOutcomeColumn(db: Database): void {
   }
 }
 
+// When run-file retention removed a run's files; see migrations/000_combined.sql.
+function addFilesRetiredAtColumn(db: Database): void {
+  if (!columnNames(db, 'remote_agent_workflow_runs').has('files_retired_at')) {
+    db.run('ALTER TABLE remote_agent_workflow_runs ADD COLUMN files_retired_at TEXT');
+  }
+}
+
 // writer_via: the surface a state write outside a run came through; older rows came
 // through the CLI. lease_*: a run's lease as of the revision; older rows have none.
 function addStateRevisionColumns(db: Database): void {
@@ -526,6 +602,15 @@ function addNodeSessionModelColumn(db: Database): void {
   if (!columnNames(db, 'remote_agent_workflow_node_sessions').has('model')) {
     db.run('ALTER TABLE remote_agent_workflow_node_sessions ADD COLUMN model TEXT');
   }
+}
+
+// The issue or pull request a wait names; see migrations/000_combined.sql.
+function addItemWaitSubjectColumns(db: Database): void {
+  const columns = columnNames(db, 'remote_agent_item_waits');
+  if (!columns.has('subject_kind'))
+    db.run('ALTER TABLE remote_agent_item_waits ADD COLUMN subject_kind TEXT');
+  if (!columns.has('subject_number'))
+    db.run('ALTER TABLE remote_agent_item_waits ADD COLUMN subject_number INTEGER');
 }
 
 // The archive trigger copies an event row by position, and CREATE TABLE AS ran

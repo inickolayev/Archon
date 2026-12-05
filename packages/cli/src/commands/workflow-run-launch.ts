@@ -1,3 +1,4 @@
+import { observesItemMetadata } from '@archon/workflows/schemas/item-role';
 import type { OwnedRunLease } from '../utils/owned-run-lease';
 import { recordWorktreeAdoption } from '@archon/isolation';
 import type {
@@ -26,6 +27,7 @@ import {
 import type { PreparedRunAiConfiguration } from '@archon/workflows/run-preflight';
 import { RUN_AI_CONFIGURATION_METADATA_KEY } from '@archon/workflows/run-ai-configuration';
 import { WORKFLOW_RUN_CONFIG_METADATA_KEY } from '@archon/workflows/run-config';
+import { CHECKOUT_HANDOFF_METADATA_KEY } from '@archon/workflows/schemas/resource-start';
 import {
   CONTINUATION_METADATA_KEY,
   SUBRUN_METADATA_KEYS,
@@ -68,6 +70,7 @@ import {
   type OwnedRunRequest,
 } from './workflow-run-admission';
 import { resolveLaunchBase, type LaunchBase } from './workflow-run-config';
+import { definitionsStartCommit } from './workflow-run-definitions';
 
 /**
  * Preflight before handing execution to a detached child. Refusals must reach the
@@ -112,7 +115,7 @@ export async function launchDetachedOwnedRun(
   if (declaration && 'lane' in declaration) admission.aiConfigurationRun = declaration.adoptedRun;
   // The item's landing branch is checked here so a missing one refuses before `Started`;
   // the child resolves it again when it cuts the worktree.
-  await resolveLaunchBase(host, options.item, admission, detachCodebase, declaration);
+  const base = await resolveLaunchBase(host, options.item, admission, detachCodebase, declaration);
   const adoptionLane = declaration && 'lane' in declaration ? declaration.lane : undefined;
   await refuseDetachedWorkspace(request, admission, adoptionLane, detachCodebase, detachIsFolder);
   const prepared = await prepareLaneAiConfiguration(
@@ -125,7 +128,8 @@ export async function launchDetachedOwnedRun(
       admission.workflow,
       detachCodebase,
       admission.continuationRun
-    )
+    ),
+    base
   );
 
   await launchDetachedRun({
@@ -260,12 +264,6 @@ export interface ForegroundLaunch {
   readonly continuation: LaunchContinuation;
   /** The prior run a resume continues; the executor performs no implicit resume detection. */
   readonly resumable: WorkflowRun | null;
-  /**
-   * Branch of the prior run's worktree, from the isolation record the resume path
-   * matches. Only a worktree-isolated run has one; the no-completed-nodes refusal
-   * names it in the relaunch command it suggests (#3154).
-   */
-  readonly resumeBranch: string | undefined;
   /** Only an explicit --branch looks one up. */
   readonly existingBranchEnv: IsolationEnvironmentRow | null | undefined;
   readonly preparedAiConfiguration: PreparedRunAiConfiguration;
@@ -308,12 +306,7 @@ export async function prepareForegroundLaunch(
     codebase,
     continuation.declaration
   );
-  const { resumable, resumeBranch } = await bindResumableRun(
-    request,
-    admission,
-    codebase,
-    workspace
-  );
+  const resumable = await bindResumableRun(request, admission, codebase, workspace);
   if (!admission.wantsIsolation && codebase?.kind !== 'folder') {
     await assertInheritedWorkflowExecutionCwd(host, workspace.workingCwd);
   }
@@ -325,7 +318,8 @@ export async function prepareForegroundLaunch(
     request,
     admission,
     foregroundLaneConfig(continuation, codebase, workspace),
-    await runExecutesInContainer(host, options, admission.workflow, codebase, resumable)
+    await runExecutesInContainer(host, options, admission.workflow, codebase, resumable),
+    base
   );
 
   const isFolderCodebase = codebase?.kind === 'folder';
@@ -344,7 +338,6 @@ export async function prepareForegroundLaunch(
     base,
     continuation,
     resumable,
-    resumeBranch,
     existingBranchEnv,
     preparedAiConfiguration,
     workspace,
@@ -372,7 +365,7 @@ function createRunAdapter(
 /**
  * Between-run continuation (#2747): resolve the declared adoption BEFORE any lane
  * decision — it dictates the lane, fail-loud (never a silent fresh start). Supersede
- * validates existence/terminality only; it deliberately inherits nothing.
+ * validates existence/terminality only; it inherits no lane.
  */
 async function bindContinuationLane(
   request: OwnedRunRequest,
@@ -442,9 +435,9 @@ async function bindResumableRun(
   admission: OwnedRunAdmission,
   codebase: Codebase | null,
   workspace: RunWorkspace
-): Promise<{ resumable: WorkflowRun | null; resumeBranch: string | undefined }> {
+): Promise<WorkflowRun | null> {
   const { host, cwd, workflowName, options } = request;
-  if (!options.resume) return { resumable: null, resumeBranch: undefined };
+  if (!options.resume) return null;
   if (!codebase) {
     throw new Error(
       'Cannot resume: Not in a git repository.\n' +
@@ -483,7 +476,7 @@ async function bindResumableRun(
   console.log(`Working path: ${workspace.workingCwd}`);
   console.log('');
 
-  return { resumable, resumeBranch: matchingEnv?.branch_name };
+  return resumable;
 }
 
 function foregroundLaneConfig(
@@ -700,6 +693,7 @@ async function createRunWorktree(
       taskBranch: worktreeTaskBranch(options, launch.continuation.adoptedTaskBranch),
       baseBranch: codebaseDefaultBranch ? git.toBranchName(codebaseDefaultBranch) : undefined,
       baseOverride: launch.base ? git.toBranchName(launch.base.branch) : undefined,
+      ...definitionsStartCommit(admission.preparedSource),
       codebaseId: codebase.id,
       // owner/repo name lets resolveOwnerRepo use the registered identity
       // instead of the _local/<basename> path fallback (#2022, #2227)
@@ -723,6 +717,7 @@ function createSetupRun(
 ): Promise<WorkflowRun> {
   const { request, admission, conversation, preparedAiConfiguration, continuation } = launch;
   const { declaration } = continuation;
+  const handoff = request.options.checkoutHandoff;
   return request.host.deps.store.createWorkflowRun({
     id: runId,
     workflow_name: admission.workflow.name,
@@ -737,10 +732,10 @@ function createSetupRun(
       ...(preparedAiConfiguration.runConfigMetadata
         ? { [WORKFLOW_RUN_CONFIG_METADATA_KEY]: preparedAiConfiguration.runConfigMetadata }
         : {}),
-      ...(admission.resolvedInputs
-        ? { [SUBRUN_METADATA_KEYS.inputs]: admission.resolvedInputs }
-        : {}),
+      ...(admission.resolvedInputs && { [SUBRUN_METADATA_KEYS.inputs]: admission.resolvedInputs }),
       ...(declaration ? { [CONTINUATION_METADATA_KEY]: declaration.stamp } : {}),
+      ...(handoff && { [CHECKOUT_HANDOFF_METADATA_KEY]: handoff }),
+      ...observesItemMetadata(admission.workflow),
     },
     ...(declaration ? { adopted_from_run_id: declaration.runId } : {}),
     ...(request.options.item === undefined ? {} : { item_key: request.options.item }),

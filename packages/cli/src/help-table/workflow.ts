@@ -25,13 +25,15 @@ export const workflowHelp: HelpGroup = {
       command: 'workflow',
       subcommand: 'run',
       spec: 'workflow run <name> [msg]',
-      description: 'Run a workflow with optional message',
+      description:
+        'Run a workflow with optional message\nWith no name, --supersedes <run-id> starts that run again from its record',
     },
     {
       command: 'workflow',
       subcommand: 'status',
       spec: 'workflow status',
       description: 'Show running/paused workflows for this project',
+      scopedFlags: [{ spec: '--lost', description: 'Only runs whose owner process is gone' }],
     },
     {
       command: 'workflow',
@@ -174,10 +176,24 @@ export const workflowHelp: HelpGroup = {
             'exit 75 when Archon is updated, for the supervisor to restart',
         },
         { spec: '--json', description: 'One JSON document per pass' },
-        { spec: 'schedule install|remove', description: 'Manage a macOS wake timer' },
+        {
+          spec: '--sources <file>',
+          description:
+            'The ARCHON_WEBHOOK_SOURCES file for this process only; install records\n' +
+            "the installing shell's ARCHON_WEBHOOK_SOURCES in the job this way",
+        },
+        {
+          spec: 'schedule install|remove|status',
+          description:
+            "Manage this install's wake --watch job (launchd, systemd user timer,\n" +
+            'or Task Scheduler); status says whether it is installed and loaded,\n' +
+            "and how the job's watch ended its last pass",
+        },
         {
           spec: '--interval <seconds>',
-          description: 'Timer interval (positive integer, default: 5)',
+          description:
+            'install only: seconds before an exited watch starts again (default: 5;\n' +
+            'Windows: whole minutes, default 60)',
         },
       ],
     },
@@ -299,6 +315,13 @@ export const workflowHelp: HelpGroup = {
     },
     {
       command: 'workflow',
+      subcommand: 'end',
+      spec: 'workflow end --item <key> -- <reason>',
+      description:
+        'End an item of this project: nothing more will happen on it. Its stop leaves attention and\nreads show who ended it and why; a newer run or start opens it again. Refused while anything\non the item is active or waiting, naming it',
+    },
+    {
+      command: 'workflow',
       subcommand: 'link',
       spec: 'workflow link --item <key> --kind <kind> --to <key>',
       description:
@@ -332,6 +355,13 @@ export const workflowHelp: HelpGroup = {
     },
     {
       command: 'workflow',
+      subcommand: 'result',
+      spec: 'workflow result <run-id> --project-of <run-id>',
+      description:
+        "A run's returned result and outcome, read only in the project of the run\n--project-of names (archon:script runResult())",
+    },
+    {
+      command: 'workflow',
       subcommand: 'merged',
       spec: 'workflow merged --item <key> --change <ref> --at <ISO>',
       description:
@@ -348,16 +378,67 @@ export const workflowHelp: HelpGroup = {
     },
     {
       command: 'workflow',
-      subcommand: 'landing',
-      spec: 'workflow landing --item <key> --branch <name>',
+      subcommand: 'title',
+      spec: 'workflow title --item <key> --text <title>',
       description:
-        "Record the branch an item's change lands on. Every fresh run on the item, and on\nan item part_of it that records none, is cut from it and proposes against it.\nRecording again replaces it",
+        'Set what an item is called. Every read of the item returns it beside the key.\nSetting it again replaces it',
+      scopedFlags: [
+        {
+          spec: '--item-of <run-id>',
+          description: 'In place of --item: the item the run is on, in its own project',
+        },
+        { spec: '--text <title>', description: 'The title' },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'landing',
+      spec: 'workflow landing --item <key> --branch <name> [--from <start-point>]',
+      description:
+        "Record the branch an item's change lands on. Every fresh run on the item, and on\nan item part_of it that records none, is cut from it and proposes against it.\nRecording again replaces it. With --from, first create the branch on the remote",
       scopedFlags: [
         {
           spec: '--item-of <run-id>',
           description: 'In place of --item: the item the run is on, in its own project',
         },
         { spec: '--branch <name>', description: 'The branch the item lands on' },
+        {
+          spec: '--from <start-point>',
+          description:
+            "Create the branch on the remote from this commit or branch (<remote>/main for the\nremote's tip) before recording; an existing branch is left as it is",
+        },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'change',
+      spec: 'workflow change --item <key> --change <ref>',
+      description:
+        "Record the change proposed for an item, such as its pull request URL. A run's end on\nthe item records a merge the forge reports for it, however it was merged.\nRecording again replaces it",
+      scopedFlags: [
+        {
+          spec: '--item-of <run-id>',
+          description: 'In place of --item: the item the run is on, in its own project',
+        },
+        { spec: '--change <ref>', description: 'The change, such as its pull request URL' },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'priority',
+      spec: 'workflow priority --item <key> [--clear]',
+      description:
+        'Give an item priority. Its queued starts, and those of items part_of it, go ahead of\nordinary queued starts on each resource at the next drain; a held slot is never taken',
+      scopedFlags: [
+        {
+          spec: '--item-of <run-id>',
+          description: 'In place of --item: the item the run is on, in its own project',
+        },
+        {
+          spec: '--clear',
+          description:
+            "Remove the item's own priority; one it has from a work order stays until\ncleared there",
+        },
       ],
     },
     {
@@ -480,7 +561,24 @@ export const workflowHelp: HelpGroup = {
       command: 'workflow',
       subcommand: 'cleanup',
       spec: 'workflow cleanup [days]',
-      description: 'Delete terminal runs older than N days (default: 7)',
+      description:
+        'Delete terminal runs older than N days (default: 7) with their artifacts, logs and frozen sources',
+      scopedFlags: [
+        {
+          spec: '--orphans',
+          description:
+            'Instead, list files of runs that have no row (deleted earlier), older than 6 hours',
+        },
+        {
+          spec: '--retention',
+          description:
+            'Instead, list the files and streamed provider event rows of runs that ended more than retention.days ago, which retention removes while keeping their rows and every other event',
+        },
+        {
+          spec: '--yes',
+          description: 'With --orphans or --retention, remove what is listed',
+        },
+      ],
     },
   ],
 };

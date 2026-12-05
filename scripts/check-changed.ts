@@ -1,36 +1,43 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, normalize } from 'node:path';
+import { BASELINE_PATH } from './check-mock-modules';
 import type { PackageManifest } from './check-package-edges';
+import { LINT_CHECKS, type LintStep, lintSteps } from './lint';
 import {
   packRunnerInputs,
+  rootScriptImports,
   shouldRunEveryJob,
   shouldRunPackTests,
   shouldRunTestSuite,
+  trackedFiles,
   workspaceTestInputs,
 } from './should-run-test-suite';
 import {
   REPO_ROOT,
   ROOT_TSC_PROJECTS,
   type TypeCheckTask,
-  packageTask,
+  type WorkspaceManifest,
+  packageCheck,
   reportTypeChecks,
-  rootProjectTask,
   runTypeChecks,
+  typeCheckTasks,
   workspacePackages,
 } from './type-check';
 import { VALIDATE_CHECKS } from './validate';
 
 /**
  * `bun run check:changed`: type-check and test the packages a change touches plus every package
- * that depends on them, then run lint and the ratchet. It is the local check while building and
- * before pushing; CI stays the full validation, so this never reports a full pass.
+ * that depends on them, then run lint scoped to them and the ratchet. It is the local check while
+ * building and before pushing; CI stays the full validation, so this never reports a full pass.
  *
  * The scope comes from the package manifests (`workspace:` dependencies) and from CI's own change
  * classifier in `should-run-test-suite.ts`, so a file that CI treats as prose or as a reason to
- * run every job is treated the same way here. Steps run commands their owners already have: each
- * package's own `type-check` and `test` scripts, and the `validate.ts` checks by id for lint, the
- * ratchet, the type-check and the root and pack tests.
+ * run every job is treated the same way here. Steps run commands their owners already have: one
+ * `tsc -b` over the scoped projects from `type-check.ts` (which also brings their dependencies up
+ * to date from cache), each package's own `test` script, the lint checks `scripts/lint.ts` lists
+ * (see `lintPlan`), and the `validate.ts` checks by id for the ratchet, the type-check and the
+ * root and pack tests.
  */
 
 /** The root manifest as a graph node: its devDependencies name workspace packages. */
@@ -47,11 +54,13 @@ export interface WorkspaceGraph {
 export interface ClassifierInputs {
   packRunner: ReadonlySet<string>;
   workspaceTest: ReadonlySet<string>;
+  /** Changed files outside `packages/` that a workspace package ships, to the packages that do. */
+  shipped: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface ScopedChange {
   kind: 'scoped';
-  /** Package name to why it is checked: `changed` or `depends on <name>`. */
+  /** Package name to why it is checked: `changed`, `imported` or `depends on <name>`. */
   packages: Map<string, string>;
   rootScripts: boolean;
   pack: boolean;
@@ -94,6 +103,55 @@ type FileScope =
   | { kind: 'everything'; because: string }
   | { kind: 'checked'; packages: string[]; reason: string; rootScripts: boolean; pack: boolean };
 
+/**
+ * The changed files outside `packages/` that a workspace package ships, each to the packages that
+ * ship it, derived the way CI derives root-script inputs: a tracked non-Markdown file under a
+ * package that names the file's path makes that package an owner. `.claude/skills/` is here
+ * because `packages/cli/src/bundled-skill.ts` imports it as text.
+ */
+export function packageShippedInputs(
+  repo: string,
+  directories: ReadonlyMap<string, string>,
+  changed: Iterable<string>
+): Map<string, Set<string>> {
+  const wanted = new Set(changed);
+  const owners = new Map<string, Set<string>>();
+  if (wanted.size === 0) return owners;
+  const byDirectory = new Map([...directories].map(([name, directory]) => [directory, name]));
+  for (const file of trackedFiles(repo, 'packages')) {
+    if (file.endsWith('.md') || file.endsWith('.mdx')) continue;
+    const name = byDirectory.get(/^packages\/[^/]+/.exec(file)?.[0] ?? '');
+    if (name === undefined) continue;
+    for (const target of namedFiles(repo, file, wanted)) {
+      owners.set(target, (owners.get(target) ?? new Set()).add(name));
+    }
+  }
+  return owners;
+}
+
+/** The changed files `file` names: a repository path, or an import relative to `file`. */
+function namedFiles(repo: string, file: string, wanted: ReadonlySet<string>): string[] {
+  const source = readFileSync(join(repo, file), 'utf8');
+  const found: string[] = [];
+  // A reference is delimited, not spelled: everything up to whitespace, a quote or a bracket
+  // is one path, and only then is its extension checked. A whitelist of path characters
+  // would cut `config/settings.yaml.example` at `.yaml`, or `a+config/settings.yaml` at `+`,
+  // and name a file nobody referenced. Trailing punctuation ends a sentence, not a path.
+  for (const match of source.matchAll(/[^\s'"`()[\]{}<>]+/g)) {
+    const token = match[0].replace(/[.,;:]+$/, '');
+    if (!/\.(?:md|mdx|sql|txt|yaml|yml)$/.test(token)) continue;
+    // `./` and `../` name a path relative to the naming file only; anything else is a
+    // repository path. Looking a relative reference up at the root as well would give a
+    // package an unrelated root file that happens to share the relative path.
+    const target =
+      token.startsWith('./') || token.startsWith('../')
+        ? normalize(join(dirname(file), token)).replaceAll('\\', '/')
+        : token;
+    if (wanted.has(target)) found.push(target);
+  }
+  return found;
+}
+
 function packageScope(file: string, graph: WorkspaceGraph): FileScope | undefined {
   const packageDirectory = /^packages\/[^/]+/.exec(file)?.[0];
   if (packageDirectory === undefined) return undefined;
@@ -126,6 +184,16 @@ function classify(file: string, graph: WorkspaceGraph, inputs: ClassifierInputs)
   if (file.startsWith('.archon/')) {
     // Root script tests import pack modules, so a pack change runs them too.
     return { kind: 'checked', packages: [], reason: '', rootScripts: true, pack: true };
+  }
+  const shipped = inputs.shipped.get(file);
+  if (shipped !== undefined && shipped.size > 0) {
+    return {
+      kind: 'checked',
+      packages: [...shipped],
+      reason: 'imported',
+      rootScripts: false,
+      pack: false,
+    };
   }
   return { kind: 'everything', because: `${file} maps to no package or root project` };
 }
@@ -190,6 +258,53 @@ function withDependents(scope: ScopedChange, graph: WorkspaceGraph): ScopedChang
   return scope;
 }
 
+/** The lint checks this change runs, and why they all run whole when they do. */
+export interface LintPlan {
+  steps: LintStep[];
+  wholeBecause: string[];
+}
+
+const TSCONFIG = /(?:^|\/)tsconfig[^/]*\.json$/;
+
+/**
+ * Files whose change can alter a lint result anywhere: the lint scripts and the root scripts
+ * they import, and the mock.module() baseline. Any tsconfig counts too (see `lintPlan`).
+ */
+export function lintInputs(repo: string, changed: Iterable<string>): Set<string> {
+  const scripts = LINT_CHECKS.flatMap(check =>
+    check.args.filter(arg => arg.startsWith('scripts/'))
+  );
+  return new Set([
+    BASELINE_PATH,
+    ...rootScriptImports(repo, ['scripts/lint.ts', ...scripts], changed),
+  ]);
+}
+
+/**
+ * Lint runs whole when the change reaches everything or touches a lint input, since then any
+ * file's result can change. Otherwise it runs scoped to the packages in scope (changed ones and
+ * their dependents) and the root scripts when they are in scope.
+ */
+export function lintPlan(
+  scope: ChangeScope,
+  files: readonly string[],
+  graph: WorkspaceGraph,
+  inputs: ReadonlySet<string>
+): LintPlan {
+  if (scope.kind === 'everything') {
+    return { steps: lintSteps(), wholeBecause: ['the change reaches everything'] };
+  }
+  const touched = files.filter(file => inputs.has(file) || TSCONFIG.test(file));
+  if (touched.length > 0) {
+    return { steps: lintSteps(), wholeBecause: touched.map(file => `${file} is a lint input`) };
+  }
+  const directories = [
+    ...[...scope.packages.keys()].flatMap(name => graph.directories.get(name) ?? []).sort(),
+    ...(scope.rootScripts ? ['scripts'] : []),
+  ];
+  return { steps: lintSteps({ directories }), wholeBecause: [] };
+}
+
 function git(args: string[], repo: string): string {
   const result = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
   if (result.status !== 0) {
@@ -245,10 +360,21 @@ const LEFT_TO_CI =
   'packages/cli/src/cli.ts, root tests that read package files, web types generated from the ' +
   'server API).';
 
-function printScope(scope: ChangeScope, graph: WorkspaceGraph): void {
+function printLint(lint: LintPlan): void {
+  console.log('Lint checks:');
+  for (const step of lint.steps) {
+    console.log(`  ${step.id}: ${step.run}${step.note === '' ? '' : ` (${step.note})`}`);
+  }
+  if (lint.wholeBecause.length > 0) {
+    console.log(`  Whole because: ${lint.wholeBecause.join('; ')}`);
+  }
+}
+
+function printScope(scope: ChangeScope, graph: WorkspaceGraph, lint: LintPlan): void {
   if (scope.kind === 'everything') {
     console.log('The change reaches everything, so this runs the full local set:');
     for (const reason of scope.because) console.log(`  ${reason}`);
+    printLint(lint);
     return;
   }
   const all = [...graph.directories.keys()].sort();
@@ -266,6 +392,7 @@ function printScope(scope: ChangeScope, graph: WorkspaceGraph): void {
     console.log('Prose and inert files, which nothing checks:');
     for (const file of scope.unchecked) console.log(`  ${file}`);
   }
+  printLint(lint);
 }
 
 type Step = { label: string; run: () => Promise<number> };
@@ -280,11 +407,27 @@ function command(label: string, args: readonly string[], cwd = REPO_ROOT): Step 
   };
 }
 
+/** The type-check tasks for a scoped change: its packages, plus the root projects it reaches. */
+export function scopedTypeChecks(
+  scope: ScopedChange,
+  packages: readonly WorkspaceManifest[]
+): TypeCheckTask[] {
+  const checks = packages.flatMap(manifest => packageCheck(manifest) ?? []);
+  return typeCheckTasks(
+    [
+      ...checks.flatMap(check => (check.kind === 'project' ? [check.path] : [])),
+      ...(scope.rootScripts ? ['scripts/tsconfig.json'] : []),
+      ...(scope.pack ? ROOT_TSC_PROJECTS.filter(p => p.startsWith('.archon/')) : []),
+    ],
+    checks.flatMap(check => (check.kind === 'script' ? [check.task] : []))
+  );
+}
+
 function typeCheckStep(tasks: TypeCheckTask[]): Step {
   return {
     label: 'type-check',
     run: async () => {
-      console.log(`\n=== type-check (${tasks.map(task => task.name).join(', ')}) ===`);
+      console.log('\n=== type-check ===');
       return reportTypeChecks(await runTypeChecks(tasks), tasks.length);
     },
   };
@@ -297,9 +440,13 @@ function validateSteps(id: string, label: string, extra: readonly string[] = [])
   return check.commands.map(args => command(label, [...args, ...extra]));
 }
 
-function steps(scope: ChangeScope, base: string): Step[] {
+function steps(scope: ChangeScope, lint: LintPlan, base: string): Step[] {
   const tail = [
-    ...validateSteps('lint', 'lint (whole repository)'),
+    ...lint.steps
+      .filter(step => step.run !== 'skipped')
+      .map(step =>
+        command(`lint: ${step.id} (${step.run}${step.note && `: ${step.note}`})`, step.args)
+      ),
     ...validateSteps('ratchet', `ratchet against ${base}`, ['--base', base]),
   ];
   if (scope.kind === 'everything') {
@@ -311,13 +458,7 @@ function steps(scope: ChangeScope, base: string): Step[] {
     ];
   }
   const packages = workspacePackages().filter(manifest => scope.packages.has(manifest.name));
-  const tasks = [
-    ...packages.flatMap(manifest => packageTask(manifest) ?? []),
-    ...(scope.rootScripts ? [rootProjectTask('scripts/tsconfig.json')] : []),
-    ...(scope.pack
-      ? ROOT_TSC_PROJECTS.filter(p => p.startsWith('.archon/')).map(p => rootProjectTask(p))
-      : []),
-  ];
+  const tasks = scopedTypeChecks(scope, packages);
   // One package's test groups at a time keeps peak memory near a single package's.
   const tests = [
     ...packages
@@ -345,12 +486,14 @@ async function main(argv: readonly string[]): Promise<number> {
   const scope = changeScope(files, graph, {
     packRunner: packRunnerInputs(REPO_ROOT, files),
     workspaceTest: workspaceTestInputs(REPO_ROOT, files),
+    shipped: packageShippedInputs(REPO_ROOT, graph.directories, files),
   });
-  printScope(scope, graph);
+  const lint = lintPlan(scope, files, graph, lintInputs(REPO_ROOT, files));
+  printScope(scope, graph, lint);
   console.log(LEFT_TO_CI);
   if (list) return 0;
 
-  for (const step of steps(scope, base)) {
+  for (const step of steps(scope, lint, base)) {
     const code = await step.run();
     if (code !== 0) {
       console.error(`\ncheck:changed failed at: ${step.label} (exit ${String(code)})`);

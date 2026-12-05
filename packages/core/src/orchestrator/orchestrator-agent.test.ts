@@ -804,6 +804,24 @@ describe('typed chat tools', () => {
     expect(mockDispatchBackgroundWorkflow).not.toHaveBeenCalled();
     expect(mockExecuteWorkflow).not.toHaveBeenCalled();
   });
+
+  test('a turn the operator stops after queueing a launch dispatches nothing', async () => {
+    const controller = new AbortController();
+    mockSendQuery.mockImplementationOnce(async function* () {
+      const options = mockSendQuery.mock.calls.at(-1)?.[3] as { nativeTools: NativeTool[] };
+      await options.nativeTools.find(t => t.name === 'invoke_workflow')!.handler(launch);
+      yield { type: 'agent_message_chunk', text: 'On it.' };
+      controller.abort();
+      throw new Error('Query aborted');
+    });
+    await handleMessage(makePlatform(), 'conv-1', 'fix the login bug', {
+      actor: operator,
+      abortSignal: controller.signal,
+    });
+
+    expect(mockDispatchBackgroundWorkflow).not.toHaveBeenCalled();
+    expect(mockExecuteWorkflow).not.toHaveBeenCalled();
+  });
 });
 
 // ─── Natural-language approval routing ──────────────────────────────────────
@@ -1388,7 +1406,9 @@ describe('stopping a turn', () => {
     expect(stopTurn('conv-1')).toBe(true);
     await turn;
 
-    expect(sentTexts(platform)).toContain(TURN_STOPPED_NOTICE);
+    // The turn saw the stop in flight, so chat-turn's own marker is the one note it gets.
+    expect(sentTexts(platform)).toContain('Response stopped.');
+    expect(sentTexts(platform)).not.toContain(TURN_STOPPED_NOTICE);
     // The stop must not read as a failure — no error formatting reaches the chat.
     expect(sentTexts(platform).some(t => t.includes('Something went wrong'))).toBe(false);
   });
@@ -1406,7 +1426,9 @@ describe('stopping a turn', () => {
     stopTurn('conv-1');
     await turn;
 
-    expect(sentTexts(platform)).toContain(TURN_STOPPED_NOTICE);
+    // The turn saw the stop in flight, so chat-turn's own marker is the one note it gets.
+    expect(sentTexts(platform)).toContain('Response stopped.');
+    expect(sentTexts(platform)).not.toContain(TURN_STOPPED_NOTICE);
   });
 
   test('the handle is released, so the next message runs a turn of its own', async () => {

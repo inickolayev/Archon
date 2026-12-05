@@ -348,6 +348,7 @@ export async function collectAIConfig(
   let piModel: string | undefined;
   let piApiKey: string | undefined;
   let piApiKeyEnvVar: string | undefined;
+  let piApiKeyEnvVars: readonly string[] | undefined;
   let piLogin: boolean | undefined;
 
   // Collect Claude auth if selected
@@ -370,6 +371,7 @@ export async function collectAIConfig(
     piModel = piConfig.model;
     piApiKey = piConfig.apiKey;
     piApiKeyEnvVar = piConfig.apiKeyEnvVar;
+    piApiKeyEnvVars = piConfig.apiKeyEnvVars;
     piLogin = piConfig.piLogin;
   }
 
@@ -400,6 +402,7 @@ export async function collectAIConfig(
     piModel,
     piApiKey,
     piApiKeyEnvVar,
+    piApiKeyEnvVars,
     piLogin,
     defaultAssistant,
     ...(selectedProviders.length > 0 ? { defaultAssistantSelected: true } : {}),

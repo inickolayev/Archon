@@ -39,6 +39,7 @@ import {
   type StructuredOutputPass,
   providerReportedFailure,
   assertResultBeforeSettlement,
+  isProviderEvent,
 } from '../../ai-turn';
 
 /** What every stream pass of one agent attempt reads and never changes. */
@@ -191,7 +192,7 @@ export async function runStreamPass(
       const tickNow = Date.now();
 
       if (msg.type === 'result') recordResult(pc, state, pass, msg);
-      else if (msg.type !== 'settled') await providerEvents.handle(msg);
+      else if (isProviderEvent(msg)) await providerEvents.handle(msg);
       const stopped = await shouldStopStream();
       if (msg.type === 'result' && (!stopped || state.cutOff)) throwOnResultError(pc, msg);
       if (stopped) break;
@@ -264,6 +265,8 @@ function createPassEventHandler(
 ): ProviderEventHandler {
   const { ctx, nodeContext } = pc;
   const { platform, conversationId } = ctx;
+  // Marks the sends that relay this node's text; see `WorkflowMessageMetadata.nodeText`.
+  const nodeText = { nodeText: { stepName: pc.stepName } };
   return createProviderEventHandler({
     toolAttention: ctx.toolAttention.createStream({
       nodeId: pc.stepName,
@@ -291,7 +294,7 @@ function createPassEventHandler(
     onMessageText: async text => {
       state.outputText += text; // ALWAYS capture for $node_id.output
       if (pc.streamingMode === 'stream') {
-        await safeSendMessage(platform, conversationId, text, nodeContext);
+        await safeSendMessage(platform, conversationId, text, nodeContext, nodeText);
       } else {
         state.batchMessages.push(text);
       }
@@ -305,7 +308,8 @@ function createPassEventHandler(
         platform,
         conversationId,
         state.batchMessages.join('\n\n'),
-        nodeContext
+        nodeContext,
+        nodeText
       );
       state.batchMessages.length = 0;
     },

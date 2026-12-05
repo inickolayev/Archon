@@ -25,7 +25,7 @@ import { EMPTY_DIRECTORY, type Directory } from '../primitives/author';
 // EventSource in dev can miss bursts). Mirrors RunDetailPage's safety-net poll.
 const ACTIVE_POLL_MS = 3000;
 // Consider the turn done once the trailing message is an assistant reply that
-// has stayed stable this long. Independent of any SSE lock event.
+// has stayed stable this long, unless the server still reports the turn locked.
 const SETTLE_MS = 6000;
 // Hard cap so a turn that never produces a reply (server error, etc.) can't
 // disable the composer forever. Measured from the last thing that HAPPENED in
@@ -33,6 +33,7 @@ const SETTLE_MS = 6000;
 // stay busy for longer than this now that a message typed on the phone
 // mid-turn lands in the history immediately and queues behind the running
 // turn. Time since the last row is the honest reading of "nothing is coming".
+// It does not apply while the server reports the conversation locked.
 const MAX_WAIT_MS = 300_000;
 // Distance from the bottom (px) within which we treat the scroll as "at bottom"
 // — drives both auto-scroll stickiness and the jump-to-bottom button's visibility.
@@ -150,10 +151,11 @@ export function ChatPage(): ReactElement {
     () => (activeConvId !== null ? skill.listMessages(activeConvId) : Promise.resolve([]))
   );
 
-  // `busy` = a reply is pending → composer disabled + recovery poll active.
-  // Driven by message content and the send action, NOT by the SSE lock event,
-  // so it stays correct even when the per-conversation SSE drops or never
-  // connects (which it can, cross-origin in dev). SSE is a pure accelerator.
+  // `busy` = a reply is pending → composer disabled (Stop shown) + recovery poll.
+  // Driven by message content and the send action, so it stays correct even when
+  // the per-conversation SSE drops or never connects (which it can, cross-origin
+  // in dev). When SSE is there, its lock events are authoritative: lock:true keeps
+  // the turn busy through message silence, lock:false ends it at once.
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Non-error advisory (distinct channel from `error` so it doesn't read as a
@@ -171,6 +173,14 @@ export function ChatPage(): ReactElement {
   // works even when SSE is absent. The SSE lock event is a fast-path on top of it.
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settleSigRef = useRef('');
+  // The server's own word that a turn is running (SSE conversation_lock:true). While it
+  // holds, message silence does not end the turn: a long tool call is quiet, and the
+  // Stop control must stay for as long as the reply can still be stopped.
+  const serverLockedRef = useRef(false);
+  // The reply a Stop names: the turn the latest lock event said started, or the one this
+  // page's send started. A stop names it so it never stops the reply queued after it.
+  const turnIdRef = useRef<string | undefined>(undefined);
+
   // Last trailing message seen, whatever its role — the clock the hard cap
   // below runs against.
   const activitySigRef = useRef('');
@@ -198,19 +208,30 @@ export function ChatPage(): ReactElement {
     if (id !== null) invalidate(K.messages(id));
   }, []);
 
-  // SSE accelerator: invalidates the message cache on text/tool events, and via
-  // onLockChange ends the turn the instant the server releases the conversation
-  // lock (conversation_lock:false) instead of waiting out SETTLE_MS. Must be
-  // useCallback-stable — the hook's effect depends on it, so an inline lambda
-  // would reconnect the EventSource on every render.
+  // SSE accelerator: invalidates the message cache on text/tool events. Via
+  // onLockChange, conversation_lock:true holds `busy` against the settle timer and
+  // names the turn a Stop addresses; conversation_lock:false ends the turn at once
+  // instead of waiting out SETTLE_MS. Must be useCallback-stable — the hook's effect
+  // depends on it, so an inline lambda would reconnect the EventSource on every render.
   const onLockChange = useCallback(
-    (locked: boolean): void => {
-      if (locked) return;
+    (locked: boolean, turnId: string | undefined): void => {
+      serverLockedRef.current = locked;
+      if (locked) {
+        if (turnId !== undefined) turnIdRef.current = turnId;
+        setBusy(true);
+        return;
+      }
+      turnIdRef.current = undefined;
       finishTurn();
     },
     [finishTurn]
   );
-  useConversationSSE(activeConvId, onLockChange);
+  // A stream that closed for good reports no more locks, so the last one it reported
+  // stops counting and the settle timer and cap decide again.
+  const onStreamClosed = useCallback((): void => {
+    serverLockedRef.current = false;
+  }, []);
+  useConversationSSE(activeConvId, onLockChange, onStreamClosed);
 
   // Derive turn state from the trailing message: a user message means a reply
   // is pending; once an assistant reply lands and stays stable for SETTLE_MS the
@@ -243,7 +264,7 @@ export function ChatPage(): ReactElement {
     settleSigRef.current = sig;
     if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
     settleTimerRef.current = setTimeout(() => {
-      finishTurn();
+      if (!serverLockedRef.current) finishTurn();
     }, SETTLE_MS);
   }, [messages, finishTurn]);
   useEffect(
@@ -269,6 +290,8 @@ export function ChatPage(): ReactElement {
       settleTimerRef.current = null;
     }
     settleSigRef.current = '';
+    serverLockedRef.current = false;
+    turnIdRef.current = undefined;
     setBusy(false);
     setError(null);
     setNotice(null);
@@ -282,7 +305,10 @@ export function ChatPage(): ReactElement {
     if (!busy || activeConvId === null) return;
     busySinceRef.current = Date.now();
     const id = setInterval(() => {
-      if (Date.now() - busySinceRef.current > MAX_WAIT_MS) {
+      // The cap guards against a turn nobody reports on. A lock the server holds is a
+      // report: a reconnect's lock snapshot corrects a stale one, and a stream that
+      // closed for good drops it (onStreamClosed).
+      if (Date.now() - busySinceRef.current > MAX_WAIT_MS && !serverLockedRef.current) {
         setBusy(false);
         return;
       }
@@ -296,28 +322,6 @@ export function ChatPage(): ReactElement {
   // Reveal the raw tool trace inline (toggled from the working indicator).
   const [showTools, setShowTools] = useState(false);
 
-  // Call off the running turn. `busy` is deliberately NOT cleared here: the
-  // abort has to travel to the provider and the turn writes its own closing
-  // note, and clearing the composer before that lands would invite a second
-  // message into a conversation still finishing the first. The existing
-  // detectors (the lock event, else the settle timer) end the turn as they do
-  // for any other ending. A conversation that turns out not to be running is
-  // said out loud rather than swallowed — otherwise the button looks broken.
-  const onStop = useCallback((): void => {
-    if (activeConvId === null) return;
-    setError(null);
-    setNotice(null);
-    void (async (): Promise<void> => {
-      try {
-        const stopped = await skill.stopConversation(activeConvId);
-        if (!stopped) setNotice('Nothing was running — the turn had already finished.');
-      } catch (e: unknown) {
-        setError(e instanceof Error ? e.message : 'Could not stop the agent.');
-      }
-      invalidate(K.messages(activeConvId));
-    })();
-  }, [activeConvId]);
-
   const onSend = (text: string, files?: File[]): void => {
     if (projectId === undefined) return;
     setError(null);
@@ -330,6 +334,7 @@ export function ChatPage(): ReactElement {
           justCreatedRef.current = conv.conversationId;
           // Replace: the unsent `/chat/new` entry is not worth a Back step.
           navigate(chatPath(conv.conversationId), { replace: true });
+          turnIdRef.current = conv.turnId;
           invalidate(K.conversations(projectId));
           invalidate(K.messages(conv.conversationId));
           // createConversation is JSON-only — files can't ride the first message.
@@ -342,7 +347,7 @@ export function ChatPage(): ReactElement {
             );
           }
         } else {
-          await skill.sendMessage(activeConvId, text, files);
+          turnIdRef.current = await skill.sendMessage(activeConvId, text, files);
           invalidate(K.messages(activeConvId));
         }
       } catch (e: unknown) {
@@ -351,6 +356,20 @@ export function ChatPage(): ReactElement {
       }
       // On success `busy` stays true until the settle detector sees the reply.
     })();
+  };
+
+  // `busy` is not cleared here: the server's lock release (SSE) or the stop marker
+  // message (settle detector) returns the composer to idle once the turn has ended.
+  const onStop = (): void => {
+    if (activeConvId === null) return;
+    const turnId = turnIdRef.current;
+    if (turnId === undefined) {
+      setError('Stop failed: the server has not said which reply is running yet.');
+      return;
+    }
+    skill.cancelConversation(activeConvId, turnId).catch((e: unknown) => {
+      setError(e instanceof Error ? e.message : 'Stop failed.');
+    });
   };
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -473,7 +492,6 @@ export function ChatPage(): ReactElement {
                     onToggle={() => {
                       setShowTools(v => !v);
                     }}
-                    onStop={activeConvId !== null ? onStop : undefined}
                   />
                 ) : null}
               </StreamContextProvider>
@@ -516,6 +534,7 @@ export function ChatPage(): ReactElement {
         disabled={busy}
         quote={replyTo}
         onCancelQuote={cancelReply}
+        onStop={activeConvId !== null ? onStop : undefined}
       />
     </section>
   );

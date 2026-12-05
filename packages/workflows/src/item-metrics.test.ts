@@ -7,33 +7,44 @@ function run(workflow: string, startedAt: string, outcome: string | null = null)
   return {
     id: `${workflow}-${startedAt}`,
     workflow,
+    pack: null,
+    observes: false,
     status: 'completed',
     outcome,
     startedAt,
     completedAt: startedAt,
     cause: null,
     awaitingExecution: null,
+    startLimit: null,
     spend: { usd: null, inputTokens: null, outputTokens: null },
     heldBehind: null,
     operatorPause: null,
     hasResult: false,
     resultCommit: null,
+    changeSize: null,
   };
 }
 
 function read(key: string, runs: ItemRun[], mergedAt: string | null): ItemRead {
   return {
     item: { id: key, projectKey: 'acme/web', key },
+    standing: { runId: runs.at(-1)?.id ?? null, state: 'resting', pack: null },
     runs,
     queued: [],
     skipped: [],
     hold: null,
+    runLimit: null,
+    startLimits: [],
     waits: [],
     held: [],
     questions: [],
     answers: [],
     links: [],
     landing: null,
+    priority: null,
+    ended: null,
+    workOrder: null,
+    dependsOn: [],
     merged:
       mergedAt === null
         ? null

@@ -95,6 +95,7 @@ describe('trigger check refuses what a fire refuses', () => {
       commands: {},
     }),
     providers: providerRegistry,
+    projectOf: async () => null,
   };
 
   test.each([
@@ -134,15 +135,17 @@ describe('trigger check refuses what a fire refuses', () => {
       };
       const problems =
         kind === 'runEnded'
-          ? await runEndedBindingCheck(
-              {
-                file: 'b.json',
-                sourceInstanceId: 'b',
-                binding,
-                runEnded: { workflowName: 'plan', outcome: 'ready' },
-              },
-              deps
-            )
+          ? (
+              await runEndedBindingCheck(
+                {
+                  file: 'b.json',
+                  sourceInstanceId: 'b',
+                  binding,
+                  runEnded: { workflowName: 'plan', outcome: 'ready' },
+                },
+                deps
+              )
+            ).problems
           : await asksSettledBindingCheck(
               {
                 file: 'b.json',
@@ -168,8 +171,52 @@ describe('trigger check refuses what a fire refuses', () => {
       join(workflowsDir, 'build.yaml'),
       'name: build\ndescription: build\ninputs:\n  plan: { required: true }\n  issue: { required: true }\nnodes:\n  - id: one\n    bash: echo one\n'
     );
-    const check = (inputs: Record<string, string>, mapped: string[]) =>
-      runEndedBindingCheck(
+    const check = async (inputs: Record<string, string>, mapped: string[]) =>
+      (
+        await runEndedBindingCheck(
+          {
+            file: 'b.json',
+            sourceInstanceId: 'b',
+            binding: {
+              bindingId: 'b',
+              bindingRevision: null,
+              hostId: 'host',
+              runAsUserId: 'operator',
+              resource: 'r',
+              overlap: 'queue' as const,
+              launch: { cwd: root, workflowName: 'build', inputs, isolation: { kind: 'default' } },
+            },
+            runEnded: {
+              workflowName: 'plan',
+              outcome: 'ready',
+              inputs: Object.fromEntries(mapped.map(name => [name, { input: name }])),
+            },
+          },
+          deps
+        )
+      ).problems;
+
+    expect(await check({ issue: '1', stale: 'x' }, ['plan'])).toContainEqual(
+      expect.stringContaining("does not declare input 'stale'")
+    );
+    expect(await check({}, ['plan'])).toContainEqual("Workflow 'build' requires input 'issue'.");
+    expect(await check({ issue: '1' }, ['plan'])).not.toContainEqual(
+      expect.stringContaining("'build'")
+    );
+  });
+
+  test('an asks-settled option the asking workflow does not declare in returns.options is reported', async () => {
+    const root = track(await mkdtemp(join(tmpdir(), 'archon-binding-options-')));
+    const workflowsDir = join(root, '.archon', 'workflows');
+    await mkdir(workflowsDir, { recursive: true });
+    const asking = (options: string) =>
+      `name: plan\ndescription: plan\nreturns: { node: decide, asks: asks${options} }\nnodes:\n  - id: decide\n    bash: echo '{}'\n    output_format: { type: object, properties: {} }\n`;
+    await writeFile(
+      join(workflowsDir, 'build.yaml'),
+      'name: build\ndescription: build\nnodes:\n  - id: one\n    bash: echo one\n'
+    );
+    const check = (option: string) =>
+      asksSettledBindingCheck(
         {
           file: 'b.json',
           sourceInstanceId: 'b',
@@ -180,23 +227,27 @@ describe('trigger check refuses what a fire refuses', () => {
             runAsUserId: 'operator',
             resource: 'r',
             overlap: 'queue' as const,
-            launch: { cwd: root, workflowName: 'build', inputs, isolation: { kind: 'default' } },
+            launch: {
+              cwd: root,
+              workflowName: 'build',
+              inputs: {},
+              isolation: { kind: 'default' },
+            },
           },
-          runEnded: {
-            workflowName: 'plan',
-            outcome: 'ready',
-            inputs: Object.fromEntries(mapped.map(name => [name, { input: name }])),
-          },
+          asksSettled: { workflowName: 'plan', settled: 'answered', option },
         },
         deps
       );
 
-    expect(await check({ issue: '1', stale: 'x' }, ['plan'])).toContainEqual(
-      expect.stringContaining("does not declare input 'stale'")
+    await writeFile(
+      join(workflowsDir, 'plan.yaml'),
+      asking(', options: [{ id: land, does: d, cost: c }, { id: send-back, does: d, cost: c }]')
     );
-    expect(await check({}, ['plan'])).toContainEqual("Workflow 'build' requires input 'issue'.");
-    expect(await check({ issue: '1' }, ['plan'])).not.toContainEqual(
-      expect.stringContaining("'build'")
-    );
+    expect(await check('one-more-round')).toEqual([expect.stringContaining('one-more-round')]);
+    expect(await check('land')).toEqual([]);
+    expect(await check('other')).toEqual([]);
+
+    await writeFile(join(workflowsDir, 'plan.yaml'), asking(''));
+    expect(await check('one-more-round')).toEqual([]);
   });
 });

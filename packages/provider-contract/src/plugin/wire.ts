@@ -16,7 +16,7 @@ import { credentialSpecSchema } from '../registration';
 import { providerStopReasonSchema, type ProviderStopReason } from '../result';
 import { skillDiscoverySchema } from '../skills';
 
-export const PROVIDER_PLUGIN_PROTOCOL = 3;
+export const PROVIDER_PLUGIN_PROTOCOL = 4;
 export { PLUGIN_MAX_MESSAGE_BYTES as PROVIDER_PLUGIN_MAX_MESSAGE_BYTES } from './rpc';
 
 export const providerPluginDescriptorSchema = z.object({
@@ -137,6 +137,7 @@ export const chunkNotificationSchema = cancelNotificationSchema.extend({
 export const toolCallRequestSchema = cancelNotificationSchema.extend({
   name: z.string().min(1),
   input: z.record(z.string(), z.json()),
+  providerCallId: z.string().min(1).optional(),
 });
 export const toolCallResponseSchema = z.object({ text: z.string() });
 export const logNotificationSchema = z.object({

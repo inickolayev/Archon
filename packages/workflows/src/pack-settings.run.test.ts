@@ -16,11 +16,12 @@ import { removeTempTree } from '@archon/paths/test-utils';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { executeWorkflow } from './executor';
+import { resolveWorkflow } from './graph-plan';
 import { hydrateResumableRun } from './run-resume';
 import { discoverWorkflows } from './workflow-discovery';
 import type { WorkflowDeps } from './deps';
 import type { IWorkflowStore } from './store';
-import type { WorkflowRun } from './schemas/workflow-run';
+import { readSuppliedRunInputs, type WorkflowRun } from './schemas/workflow-run';
 import type { ResolvedWorkflow } from './schemas/workflow';
 
 let cwd: string;
@@ -170,6 +171,8 @@ nodes:
       workflow_only: 'from-workflow',
     });
     expect(dispatchOf(run)?.pack).toBe('alpha');
+    // Only what the run was invoked with, so a re-run leaves the rest to their defaults.
+    expect(readSuppliedRunInputs(run?.metadata)).toEqual({ supplied: 'from-input' });
   });
 
   it('a flat workflow has no pack and gets no settings', async () => {
@@ -252,7 +255,7 @@ nodes:
     expect(String(row?.metadata?.error)).toContain(join('.archon', 'packs', 'alpha.yaml'));
   });
 
-  it('keeps the settings a run started with across a resume, even after the project file changes', async () => {
+  it('keeps the settings and in-pack name a run started with across a resume, even after the project file changes', async () => {
     await writePackDeclaration('alpha', 'inputs:\n  tone:\n    default: plain\n');
     await writeProjectSettings('alpha', 'settings:\n  tone: before\n');
     await writePackWorkflow(
@@ -271,6 +274,13 @@ nodes:
 `
     );
 
+    // Published under another name than its `name:`, as an installed entrypoint alias is.
+    const gated = await discover('gated');
+    const published = resolveWorkflow({
+      ...gated,
+      name: 'acme/alpha:hold',
+      nodes: [...gated.nodes],
+    });
     const store = new InMemoryStore();
     const { deps, prompts } = recordingDeps(store);
     await executeWorkflow(
@@ -278,13 +288,14 @@ nodes:
       makePlatform(),
       'conv-plat',
       cwd,
-      await discover('gated'),
+      published,
       'goal',
       { conversationId: 'conv-db' },
       { baseBranch: 'main' }
     );
-    const run = runNamed(store, 'gated');
+    const run = runNamed(store, 'acme/alpha:hold');
     expect(run?.status).toBe('paused');
+    expect(dispatchOf(run)).toMatchObject({ pack: 'alpha', pack_workflow: 'gated' });
 
     await writeProjectSettings('alpha', 'settings:\n  tone: after\n');
     store.approveGate(run!.id);
@@ -295,7 +306,7 @@ nodes:
       makePlatform(),
       'conv-plat',
       cwd,
-      await discover('gated'),
+      published,
       run!.user_message,
       { conversationId: 'conv-db' },
       { ...hydrated! }
@@ -305,8 +316,127 @@ nodes:
     expect(resumed?.status).toBe('completed');
     expect(prompts.some(p => p.includes('tone is before'))).toBe(true);
     expect(prompts.some(p => p.includes('tone is after'))).toBe(false);
-    expect(dispatchOf(resumed ?? undefined)?.pack).toBe('alpha');
+    expect(dispatchOf(resumed ?? undefined)).toMatchObject({
+      pack: 'alpha',
+      pack_workflow: 'gated',
+    });
   });
+});
+
+describe('a pack run from its own folder', () => {
+  /** `cwd` as the pack's checkout; with `owner` it is published as `<owner>/kit`. */
+  async function writeFolderPack(owner: string | null = 'acme'): Promise<void> {
+    await writeFile(
+      join(cwd, 'archon-plugin.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'workflow-pack',
+        name: 'kit',
+        ...(owner !== null ? { owner } : {}),
+        description: 'fixture pack',
+        entrypoints: { gated: 'gated/gated.yaml' },
+      })
+    );
+    await mkdir(join(cwd, '.pack'), { recursive: true });
+    await writeFile(join(cwd, '.pack', 'pack.yaml'), 'inputs:\n  tone:\n    default: plain\n');
+    await mkdir(join(cwd, 'gated'), { recursive: true });
+    await writeFile(
+      join(cwd, 'gated', 'gated.yaml'),
+      `
+name: gated
+description: reads a setting after a gate
+nodes:
+  - id: gate
+    approval:
+      message: hold
+  - id: after-gate
+    prompt: "tone is $INPUTS.tone"
+    depends_on: [gate]
+`
+    );
+  }
+
+  const notices = (store: InMemoryStore, runId: string | undefined) =>
+    store.events.filter(e => e.workflow_run_id === runId && e.event_type === 'workflow_notice');
+
+  async function start(
+    store: InMemoryStore,
+    deps: WorkflowDeps,
+    platform = makePlatform()
+  ): Promise<WorkflowRun> {
+    const before = new Set(store.runs.keys());
+    await executeWorkflow(
+      deps,
+      platform,
+      'conv-plat',
+      cwd,
+      await discover('gated'),
+      'goal',
+      { conversationId: 'conv-db' },
+      { baseBranch: 'main' }
+    );
+    const run = [...store.runs.values()].find(r => !before.has(r.id));
+    if (!run) throw new Error('no run started');
+    return run;
+  }
+
+  it("reads the installed pack's settings file when its manifest declares an owner", async () => {
+    await writeFolderPack();
+    await writeProjectSettings('acme.kit', 'settings:\n  tone: from-project\n');
+    const store = new InMemoryStore();
+    const run = await start(store, recordingDeps(store).deps);
+    expect(run.metadata?.inputs).toEqual({ tone: 'from-project' });
+    // The discovery key is unchanged: only the settings file follows the published identity.
+    expect(dispatchOf(run)).toMatchObject({ pack: 'kit', pack_workflow: 'gated' });
+    expect(notices(store, run.id)).toEqual([]);
+  });
+
+  it.each([
+    ['declares an owner', 'acme', 'kit', 'acme.kit'],
+    ['declares none', null, 'acme.kit', 'kit'],
+  ])(
+    'names both files when its manifest %s and the settings sit under another key: in the startup message and a notice, once, not on resume',
+    async (_case, owner, written, expected) => {
+      await writeFolderPack(owner);
+      await writeProjectSettings(written, 'settings:\n  tone: from-project\n');
+      const store = new InMemoryStore();
+      const { deps } = recordingDeps(store);
+      const platform = makePlatform();
+      const run = await start(store, deps, platform);
+      expect(run.metadata?.inputs).toEqual({ tone: 'plain' });
+      const read = join('.archon', 'packs', `${expected}.yaml`);
+      const found = join('.archon', 'packs', `${written}.yaml`);
+      const sent = (platform.sendMessage as ReturnType<typeof mock>).mock.calls.map(call =>
+        String(call[1])
+      );
+      expect(
+        sent.filter(text => text.includes(`${read} does not exist`) && text.includes(found))
+      ).toHaveLength(1);
+      expect(notices(store, run.id).map(e => e.data)).toEqual([
+        {
+          text: expect.stringContaining(`${read} does not exist`),
+          node: null,
+          labels: { kind: 'pack_settings_misnamed', read, found },
+        },
+      ]);
+      expect(String(notices(store, run.id)[0]?.data?.text)).toContain(`${found} is not read`);
+
+      store.approveGate(run.id);
+      const hydrated = await hydrateResumableRun(deps, (await store.getWorkflowRun(run.id))!);
+      await executeWorkflow(
+        deps,
+        makePlatform(),
+        'conv-plat',
+        cwd,
+        await discover('gated'),
+        run.user_message,
+        { conversationId: 'conv-db' },
+        { ...hydrated! }
+      );
+      expect((await store.getWorkflowRun(run.id))?.status).toBe('completed');
+      expect(notices(store, run.id)).toHaveLength(1);
+    }
+  );
 });
 
 describe('composition: a run reads its own pack, a child run its own', () => {
@@ -681,7 +811,11 @@ nodes:
 
     expect(result.success).toBe(true);
     const child = runNamed(store, 'beta-child');
-    expect(dispatchOf(child)).toMatchObject({ pack: 'beta', source: 'project' });
+    expect(dispatchOf(child)).toMatchObject({
+      pack: 'beta',
+      pack_workflow: 'beta-child',
+      source: 'project',
+    });
     expect(nodeOutput(store, child?.id, 'emit')).toContain('child-tone=beta-project');
     expect(dispatchOf(runNamed(store, 'alpha-parent'))?.pack).toBe('alpha');
   });

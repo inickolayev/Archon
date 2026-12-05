@@ -13,6 +13,7 @@ import {
   pauseCursorMatches,
 } from '../store';
 import { createFileStateDocumentStore } from './state-documents';
+import { fileStoreEventRetention } from './snapshot';
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,7 +21,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { createLogger } from '@archon/paths';
 import type { IWorkflowStore } from '../store';
-import type { WorkflowRun } from '../schemas/workflow-run';
+import { isTerminalRunStatus, type WorkflowRun } from '../schemas/workflow-run';
+import {
+  PendingClaimRefusedError,
+  WorkflowRunDeleteRefusedError,
+  liveAdoptersRefusal,
+  liveDescendantsRefusal,
+} from '../store/errors';
 import type { WorkflowEventRow } from '../schemas/workflow-event';
 import {
   workflowNodeSessionSchema,
@@ -229,12 +236,15 @@ export async function createFileWorkflowStore(
     claimPendingWorkflowRun: (id, path) =>
       write([id], async (view, admission) => {
         const run = await view.getWorkflowRun(id);
-        if (
-          !run ||
-          !(await admission.canClaim(id)) ||
-          (await options.isCheckoutReleased?.(run, path))
-        )
-          return null;
+        if (!run) return null;
+        // A still-pending run refused by its own state: the claimant that tried fails it with
+        // the reason. Any other run is the view's compare-and-set to refuse.
+        if (run.status === 'pending') {
+          if (await options.isCheckoutReleased?.(run, path))
+            throw new PendingClaimRefusedError(id, 'checkout_released');
+          if (!(await admission.canClaim(id)))
+            throw new PendingClaimRefusedError(id, 'admission_revoked');
+        }
         return view.claimPendingWorkflowRun(id, path);
       }),
     updateWorkflowRun: (id, updates) => write([id], view => view.updateWorkflowRun(id, updates)),
@@ -372,6 +382,11 @@ export async function createFileWorkflowStore(
     withdrawItemRuling: async () => {
       throw new FileStoreUnsupportedError('items');
     },
+    // An end belongs to an item: none holds here, and none can be recorded.
+    getHoldingItemEnd: async () => null,
+    recordItemEnd: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
     listItemsInWindow: async () => {
       throw new FileStoreUnsupportedError('items');
     },
@@ -385,6 +400,24 @@ export async function createFileWorkflowStore(
       throw new FileStoreUnsupportedError('items');
     },
     recordItemLanding: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
+    getItemChange: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
+    recordItemChange: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
+    recordItemTitle: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
+    getItemPriority: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
+    setItemPriority: async () => {
+      throw new FileStoreUnsupportedError('items');
+    },
+    clearItemPriority: async () => {
       throw new FileStoreUnsupportedError('items');
     },
     listItemLinks: async () => {
@@ -410,6 +443,7 @@ export async function createFileWorkflowStore(
     // A wait belongs to an item too: none are open, and none can be withdrawn.
     listOpenItemWaits: async () => [],
     withdrawItemWaits: async () => ({ kind: 'not_found' }),
+    listStoppedItemRuns: () => query('all', view => view.listStoppedItemRuns()),
     listWorkflowRuns: async options => {
       const result = await query('all', view => view.listWorkflowRuns(options));
       result.runs = await Promise.all(
@@ -450,17 +484,44 @@ export async function createFileWorkflowStore(
     labelAttentionWait: (id, labelWrite) =>
       write([id], view => view.labelAttentionWait(id, labelWrite)),
     listAttentionQueueRows: () => query('all', view => view.listAttentionQueueRows()),
+    listUnfinishedRuns: () => query('all', view => view.listUnfinishedRuns()),
     signalWorkflowWait: (id, wait, payload) =>
       write([id], view => view.signalWorkflowWait(id, wait, payload)),
     // Cleanup archives logs without hydrating current-state events.
     deleteOldWorkflowRuns: days =>
       write('all', view => view.deleteOldWorkflowRuns(days), { events: false }),
+    listRunFilesRetention: days => query('all', view => view.listRunFilesRetention(days)),
+    retireRunFiles: (ids, days) =>
+      write('all', view => view.retireRunFiles(ids, days), { events: false }),
+    countRunEventsPastRetention: fileStoreEventRetention,
+    deleteRunEventsPastRetention: fileStoreEventRetention,
     deleteWorkflowRun: id =>
       commit(root, 'all', async runs => {
         const run = runs.get(id);
         if (!run) return { result: undefined, changes: {} };
-        if (!['completed', 'failed', 'cancelled'].includes(run.status))
-          throw new Error('Only terminal runs can be deleted');
+        if (!isTerminalRunStatus(run.status))
+          throw new WorkflowRunDeleteRefusedError(
+            `Cannot delete workflow run in '${run.status}' status — cancel it first`
+          );
+        // A sub-run that has not ended, at any depth, keeps its ancestors: deleting one would
+        // cut the tree that `concurrency.runs` counts as one.
+        const live: WorkflowRun[] = [];
+        const seen = new Set([id]);
+        const below = [id];
+        for (let parent = below.pop(); parent !== undefined; parent = below.pop()) {
+          for (const child of runs.values()) {
+            if (child.parent_run_id !== parent || seen.has(child.id)) continue;
+            seen.add(child.id);
+            below.push(child.id);
+            if (!isTerminalRunStatus(child.status)) live.push(child);
+          }
+        }
+        if (live.length > 0) throw liveDescendantsRefusal(id, live);
+        // A continuation that has not ended reads this run's artifacts.
+        const adopters = [...runs.values()].filter(
+          row => row.adopted_from_run_id === id && !isTerminalRunStatus(row.status)
+        );
+        if (adopters.length > 0) throw liveAdoptersRefusal(id, adopters);
         const changed = [...runs.values()]
           .filter(row => row.parent_run_id === id || row.adopted_from_run_id === id)
           .map(row => ({

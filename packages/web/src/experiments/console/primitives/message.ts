@@ -14,7 +14,10 @@ import type { ProviderEvent } from '../lib/provider-events';
 export type MessageRole = 'user' | 'assistant' | 'system';
 
 export interface InlineToolCall {
+  /** The tool's own name (`Bash`, `command_execution`, an MCP tool). */
   name: string;
+  /** The provider's display title for this call when it gave one, such as the command it runs. */
+  title?: string;
   input: Extract<ProviderEvent, { type: 'tool_call' }>['rawInput'];
   output?: string;
   /** The provider cut `output` at the contract's cap. */
@@ -91,6 +94,17 @@ export interface Message {
   workflowResult: WorkflowResultMeta | null;
   /** What was attached to it. Empty for the overwhelming majority of messages. */
   files: MessageFile[];
+  /**
+   * The message relays this step's agent text, which the run also records as provider
+   * events (`WorkflowMessageMetadata.nodeText`). Null on every other message.
+   */
+  nodeText: { stepName: string } | null;
+  /**
+   * The workflow engine stamped this message as one of its own sends that relays no node
+   * text (`WorkflowMessageMetadata.engineNotice`). With `nodeText`, it tells a run recorded
+   * by an engine that marks its relays from an older run.
+   */
+  engineNotice: boolean;
 }
 
 interface ParsedMetadata {
@@ -117,6 +131,8 @@ interface ParsedMetadata {
     runId: string;
   };
   files?: { name?: unknown; mimeType?: unknown; size?: unknown }[];
+  nodeText?: unknown;
+  engineNotice?: unknown;
 }
 
 function parseMetadata(raw: string): ParsedMetadata {
@@ -195,5 +211,13 @@ export function toMessage(raw: RawMessage): Message {
     dispatch,
     workflowResult,
     files,
+    nodeText: readNodeText(meta.nodeText),
+    engineNotice: meta.engineNotice === true,
   };
+}
+
+function readNodeText(value: unknown): Message['nodeText'] {
+  if (typeof value !== 'object' || value === null || !('stepName' in value)) return null;
+  const { stepName } = value;
+  return typeof stepName === 'string' && stepName.length > 0 ? { stepName } : null;
 }

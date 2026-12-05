@@ -72,6 +72,7 @@ describe('write command --json output', () => {
       adopted_from_run_id: null,
       output_root: null,
       checkout_baseline: null,
+      files_retired_at: null,
       item_id: null,
       origin: null,
     });
@@ -90,6 +91,7 @@ describe('write command --json output', () => {
       workflow_name: 'implement',
       status: 'running',
       last_activity_at: new Date('2026-09-20T10:00:00.000Z'),
+      parent_run_id: null,
       metadata: { execution_owner: { host: 'build-box', pid: 4242 } },
     });
     (workflowDb.cancelWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce({
@@ -113,6 +115,7 @@ describe('write command --json output', () => {
         recordedUid: null,
         lastActivityAt: '2026-09-20T10:00:00.000Z',
       },
+      restartCommand: 'archon workflow run --supersedes run-ab',
     });
   });
 
@@ -122,6 +125,8 @@ describe('write command --json output', () => {
       id: 'run-ab',
       workflow_name: 'implement',
       status: 'running',
+      parent_run_id: null,
+      metadata: {},
     });
     (workflowDb.cancelWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce({
       cancelled: true,
@@ -142,6 +147,7 @@ describe('write command --json output', () => {
       status: 'cancelled',
       workflowName: 'implement',
       owner: { outcome: 'stopped', pid: 42 },
+      restartCommand: 'archon workflow run --supersedes run-ab',
     });
   });
 
@@ -300,18 +306,49 @@ describe('workflowResumeCommand', () => {
     );
   });
 
-  it('should throw when run has no working path', async () => {
+  it('refuses a run with no working path, naming the command that starts it again', async () => {
     const workflowDb = await import('@archon/core/db/workflows');
     (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce({
       id: 'run-no-path',
       workflow_name: 'implement',
       status: 'failed',
       working_path: null,
+      parent_run_id: null,
+      metadata: {},
     });
 
     await expect(workflowResumeCommand(createTestWorkflowHost(), 'run-no-path')).rejects.toThrow(
-      'has no working path recorded'
+      'Start it again with: archon workflow run --supersedes run-no-path'
     );
+  });
+
+  it('refuses a cancelled run, naming the command that starts it again', async () => {
+    const workflowDb = await import('@archon/core/db/workflows');
+    const cancelled = {
+      id: 'run-gone',
+      workflow_name: 'implement',
+      status: 'cancelled',
+      parent_run_id: null,
+      metadata: {},
+    };
+    (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce(cancelled);
+
+    await expect(workflowResumeCommand(createTestWorkflowHost(), 'run-gone')).rejects.toThrow(
+      'with: archon workflow run --supersedes run-gone'
+    );
+
+    const stdoutSpy = spyOnJsonStdout();
+    try {
+      (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce(cancelled);
+      expect(await workflowResumeCommand(createTestWorkflowHost(), 'run-gone', true)).toBe(1);
+      expect(JSON.parse(firstJsonPayload(stdoutSpy))).toMatchObject({
+        ok: false,
+        action: 'resume',
+        restartCommand: 'archon workflow run --supersedes run-gone',
+      });
+    } finally {
+      stdoutSpy.mockRestore();
+    }
   });
 
   it('forwards the codebase recorded on the run to the resumed run', async () => {
@@ -703,7 +740,7 @@ describe('workflowApproveCommand', () => {
       "Approved but failed to resume workflow 'implement': Failed to load codebase 'cb-bad' for workflow run 'run-approve-codebase-error': database offline\n" +
         'Cannot safely discover workflows from the run worktree because project workflow files may be missing.\n' +
         'Fix the codebase lookup problem, then retry.\n' +
-        "The approval was recorded. Run 'bun run cli workflow resume run-approve-codebase-error' to retry."
+        "The approval was recorded. Run 'archon workflow resume run-approve-codebase-error' to retry."
     );
     expect(mockLogger.error).toHaveBeenCalledWith(
       expect.objectContaining({ codebaseId: 'cb-bad' }),
@@ -1876,7 +1913,7 @@ describe('workflowRejectCommand', () => {
       "Rejected but failed to resume workflow 'my-approval-workflow': Workflow run 'run-reject-missing-codebase' references codebase 'cb-missing', but that codebase no longer exists.\n" +
         'Cannot safely discover workflows from the run worktree because project workflow files may be missing.\n' +
         'Re-register the project or restore the codebase row, then retry.\n' +
-        "The rejection was recorded. Run 'bun run cli workflow resume run-reject-missing-codebase' to retry."
+        "The rejection was recorded. Run 'archon workflow resume run-reject-missing-codebase' to retry."
     );
     expect(mockLogger.error).toHaveBeenCalledWith(
       expect.objectContaining({ runId: 'run-reject-missing-codebase' }),

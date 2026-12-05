@@ -12,6 +12,7 @@ import {
   NodeFailure,
   providerReportedFailure,
   assertResultBeforeSettlement,
+  isProviderEvent,
 } from '../../ai-turn';
 import { DEFAULT_TOOL_CALL_ATTENTION_MS } from '../../../schemas/run-config';
 import { createStallMessenger, type StallMessagePass } from '../../../stall-message';
@@ -312,7 +313,9 @@ function newAttempt(run: LoopRun, stallMessages: StallMessagePass): StreamedAtte
       if (ctx.platform.getStreamingMode() !== 'stream') return;
       const cleaned = stripCompletionTags(text, node.loop.until);
       if (cleaned) {
-        await safeSendMessage(ctx.platform, ctx.conversationId, cleaned, run.msgContext);
+        await safeSendMessage(ctx.platform, ctx.conversationId, cleaned, run.msgContext, {
+          nodeText: { stepName },
+        });
       }
     },
   });
@@ -480,9 +483,9 @@ function attemptPrompt(
   return `${basePrompt}\n\n---\n\nYour previous response did not match the required output schema:\n${reask.errors.map(e => `- ${e}`).join('\n')}\n\nRespond again with output that satisfies the schema exactly.`;
 }
 
-/** One attempt's pass and the chunks it streams. */
 function iterationChunks(
   run: LoopRun,
+  state: LoopState,
   i: number,
   attempt: StreamedAttempt,
   finalPrompt: string,
@@ -497,8 +500,9 @@ function iterationChunks(
       ? position.thread.sessionId
       : undefined
   );
-  const send = (resumeSessionId: string | undefined): AsyncGenerator<MessageChunk> =>
-    run.aiClient.sendQuery(finalPrompt, ctx.cwd, resumeSessionId, {
+  const send = (resumeSessionId: string | undefined): AsyncGenerator<MessageChunk> => {
+    state.providerCalled = true;
+    return run.aiClient.sendQuery(finalPrompt, ctx.cwd, resumeSessionId, {
       ...run.resolvedOptions,
       env: run.iterationEnv,
       abortSignal: attempt.abort.signal,
@@ -507,6 +511,7 @@ function iterationChunks(
         : {}),
       ...(pass.continuesThread ? { forkSession: false } : {}),
     });
+  };
   // A same-session correction continues the thread this iteration wrote seconds ago; a
   // stale-resume fallback would start a fresh session holding only the correction text.
   const generator = pass.continuesThread
@@ -536,7 +541,7 @@ async function consumeIterationStream(
   const { attempt, watchdogResets } = scope;
   const { providerEvents } = attempt;
   const finalPrompt = attemptPrompt(run, state, i, listings, scope.position.reask);
-  const { pass, generator } = iterationChunks(run, i, attempt, finalPrompt, scope.position);
+  const { pass, generator } = iterationChunks(run, state, i, attempt, finalPrompt, scope.position);
   const effectiveIdleTimeout = node.idle_timeout ?? STEP_IDLE_TIMEOUT_MS;
   const shouldStopStream = (): Promise<boolean> => stopStreamIfRunStopped(run, i, attempt);
   try {
@@ -584,7 +589,7 @@ async function consumeIterationStream(
       if (msg.type === 'result') {
         attempt.sawResult = true;
         applyResultChunk(run, state, i, scope, pass.threadsSession, msg);
-      } else if (msg.type !== 'settled') await providerEvents.handle(msg);
+      } else if (isProviderEvent(msg)) await providerEvents.handle(msg);
       const stopped = await shouldStopStream();
       if (msg.type === 'result' && (!stopped || attempt.cutOff)) throwOnResultFailure(run, i, msg);
       if (stopped) break;

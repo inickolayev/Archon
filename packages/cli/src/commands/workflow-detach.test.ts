@@ -290,6 +290,9 @@ describe('workflowRunCommand — detach', () => {
       expect.objectContaining({ adopted_from_run_id: adoptedRunId })
     );
     expect(spawnCmd).not.toContain('--branch');
+    // No explicit source: the child must find the workflow in the adopted lane, as an
+    // inline adopt does, so no source may be pinned on its argv.
+    expect(spawnCmd).not.toContain('--workflow-source');
   });
 
   // #2872 — the launch printed `Started` and exited 0 while the child died on adoption
@@ -652,12 +655,8 @@ describe('workflowRunCommand — detach', () => {
   // check in the child.
   it('refuses an isolating launch whose project lookup fails, before forking', async () => {
     jest.useRealTimers();
-    const { discoverWorkflowsWithConfig } = await import('@archon/workflows/workflow-discovery');
     const codebaseDb = await import('@archon/core/db/codebases');
-    (discoverWorkflowsWithConfig as ReturnType<typeof mock>).mockResolvedValueOnce({
-      workflows: [makeTestWorkflowWithSource({ name: 'assist', description: 'Help' })],
-      errors: [],
-    });
+    // A worktree run looks its project up to plan its definitions, before discovery.
     (codebaseDb.findCodebaseByDefaultCwd as ReturnType<typeof mock>).mockRejectedValueOnce(
       new Error('ECONNREFUSED')
     );
@@ -1442,6 +1441,7 @@ describe('workflowApproveCommand / workflowRejectCommand / workflowResumeCommand
     conversation_id: 'conv-123',
     user_message: 'hello',
     metadata: { approval: { nodeId: 'gate', message: 'Approve?' } },
+    files_retired_at: null,
   };
 
   it('approve --detach spawns a detached child (minus --detach) without changing run state in the parent', async () => {
@@ -1830,7 +1830,7 @@ describe('workflowApproveCommand / workflowRejectCommand / workflowResumeCommand
     try {
       await expect(
         workflowResumeCommand(createTestWorkflowHost(), 'run-123', undefined, undefined, true)
-      ).rejects.toThrow('has no working path recorded');
+      ).rejects.toThrow('failed before its checkout was prepared');
       expect(spawnSpy.mock.calls.length).toBe(0);
     } finally {
       spawnSpy.mockRestore();

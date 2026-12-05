@@ -106,10 +106,7 @@
       "@archon/workflows/workflow-discovery"
     ],
     "packages/cli/src/commands/workflow-continuation-source.test.ts": ["../utils/stdout"],
-    "packages/cli/src/commands/workflow-continuations.test.ts": [
-      "../utils/stdout",
-      "@archon/core/workflows/continuation-resume"
-    ],
+    "packages/cli/src/commands/workflow-continuations.test.ts": ["../utils/stdout"],
     "packages/cli/src/test-support/workflow-harness-checkout.ts": [
       "@archon/git",
       "@archon/isolation"
@@ -556,7 +553,6 @@
       "@archon/core/db/conversations",
       "@archon/core/db/isolation-environments",
       "@archon/core/db/messages",
-      "@archon/core/db/workflow-events",
       "@archon/core/db/workflows"
     ],
     "packages/server/src/routes/api.conversation-ownership.test.ts": [
@@ -675,13 +671,9 @@
       "@archon/workflows/defaults",
       "@archon/workflows/loader",
       "@archon/workflows/resource-source",
-      "@archon/workflows/workflow-discovery",
-      "@archon/workflows/workflow-source"
+      "@archon/workflows/workflow-discovery"
     ],
     "packages/server/src/routes/webhooks.test.ts": ["@archon/paths"],
-    "packages/server/src/services/workflow-continuation-scheduler.test.ts": [
-      "@archon/core/workflows/continuation-resume"
-    ],
     "packages/server/src/services/workflow-resume-service.test.ts": [
       "@archon/core/db/conversations",
       "@archon/core/services/run-live-owner",
@@ -819,75 +811,7 @@
       "unicodeOr",
       "updateSettings"
     ],
-    "@earendil-works/pi-ai": [
-      "AssistantMessageEventStream",
-      "DEFAULT_MAX_AGENT_RETRY_DELAY_MS",
-      "EventStream",
-      "InMemoryCredentialStore",
-      "InMemoryModelsStore",
-      "ModelsError",
-      "StringEnum",
-      "Type",
-      "appendAssistantMessageDiagnostic",
-      "calculateCost",
-      "clampThinkingLevel",
-      "cleanupSessionResources",
-      "collapseSystemMessages",
-      "contentText",
-      "createAssistantMessageDiagnostic",
-      "createAssistantMessageEventStream",
-      "createFauxCore",
-      "createInitialSystemMessage",
-      "createModels",
-      "createProvider",
-      "declarationsEqual",
-      "defaultProviderAuthContext",
-      "envApiKeyAuth",
-      "extractDiagnosticError",
-      "fauxAssistantMessage",
-      "fauxProvider",
-      "fauxText",
-      "fauxThinking",
-      "fauxToolCall",
-      "formatThrownValue",
-      "getCurrentSystemMessage",
-      "getCurrentSystemPrompt",
-      "getCurrentTools",
-      "getDeclaredTools",
-      "getInitialSystemMessage",
-      "getModelType",
-      "getOverflowPatterns",
-      "getSupportedThinkingLevels",
-      "getSystemMessageText",
-      "getToolStateChanges",
-      "hasApi",
-      "hasNonAdditiveToolChanges",
-      "hasToolRedefinitions",
-      "isContextOverflow",
-      "isModelType",
-      "isRecoverableLength",
-      "isRetryableAssistantError",
-      "lazyApi",
-      "lazyOAuth",
-      "lazyStream",
-      "modelsAreEqual",
-      "normalizeContext",
-      "parseJsonWithRepair",
-      "parseStreamingJson",
-      "parseToolCallArguments",
-      "registerSessionResourceCleanup",
-      "renderSystemMessageUpdate",
-      "repairJson",
-      "resolveTranscript",
-      "resolveTranscriptTools",
-      "retryAssistantCall",
-      "retryDelayMs",
-      "toToolDeclaration",
-      "uuidv7",
-      "validateToolArguments",
-      "validateToolCall",
-      "withoutInitialSystemMessage"
-    ],
+    "@earendil-works/pi-ai": ["AssistantMessageEventStream"],
     "@earendil-works/pi-coding-agent": [
       "AgentSession",
       "AgentSessionRuntime",
@@ -922,7 +846,6 @@
       "OAuthSelectorComponent",
       "ProjectTrustStore",
       "RpcClient",
-      "SessionManager",
       "SessionSelectorComponent",
       "SettingsManager",
       "SettingsSelectorComponent",
@@ -2719,10 +2642,6 @@
       "withRunLiveOwner"
     ],
     "packages/core/src/utils/error-formatter.ts": ["formatProviderFailure"],
-    "packages/core/src/workflows/continuation-resume.ts": [
-      "resumeRunContinuation",
-      "unverifiableSourceGuidance"
-    ],
     "packages/core/src/workflows/sql-host.ts": [
       "createWorkflowHostStore",
       "subscribeToSqlEventDoorbell",
@@ -2827,7 +2746,6 @@
       "registerWorktree",
       "resolveFolderBackend",
       "resolveRepoLocalOverride",
-      "validateWorktreePostCreate",
       "worktreeRegistrationMetadata"
     ],
     "packages/paths/src/cli-command.ts": ["archonCliInvocation"],
@@ -3119,7 +3037,6 @@
       "loadWorkflowSource",
       "prepareWorkflowSource",
       "preparedWorkflowSourceRecord",
-      "recordSelectedWorkflow",
       "resolveRunSourceCapture",
       "withCapturedSource",
       "workflowSourceConfigFrom"
@@ -3129,29 +3046,6 @@
       "discoverWorkflows",
       "isValidWorkflowFolderSegment",
       "liveSourceRoots"
-    ],
-    "packages/workflows/src/workflow-source.ts": [
-      "DEFAULT_WORKFLOW_SOURCE_CONFIG",
-      "WorkflowSourceIntegrityError",
-      "WorkflowSourceUnavailableError",
-      "assertCapturedFilesPresent",
-      "assertWorkflowSourceIntegrity",
-      "captureWorkflowSource",
-      "capturedSourceReadGuard",
-      "capturedSourceRoots",
-      "installedWorkflowName",
-      "isSourceReadFailure",
-      "isSystemError",
-      "listInstalledPacks",
-      "loadWorkflowSource",
-      "packDirectory",
-      "packagedWorkflowDirectory",
-      "recordSelectedWorkflow",
-      "resolveChildDiscoveryRoot",
-      "resolveChildInstalledPacks",
-      "resolveRunSourceCapture",
-      "workflowSourceConfigForRoots",
-      "workflowSourceConfigSchema"
     ],
     "pg": [
       "Client",

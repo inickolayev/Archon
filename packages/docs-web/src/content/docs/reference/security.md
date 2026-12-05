@@ -45,7 +45,7 @@ Archon runs the Claude Code SDK in `bypassPermissions` mode. This means the AI a
 - There is no per-action confirmation step.
 
 **Mitigations:**
-- Each conversation runs in an isolated git worktree by default, limiting the blast radius of any changes.
+- Each conversation runs in a git worktree by default, a checkout separate from the repository's main checkout. Runs that reuse a worktree, such as two runs on the same named branch, share its files. A worktree is not a security or network boundary: commands still run on the host, with its network and environment.
 - Workflows support per-node tool restrictions (see below) to constrain what the AI can do at each step.
 - The system is designed as a single-developer tool -- there is no multi-tenant isolation.
 
@@ -55,7 +55,7 @@ Because `bypassPermissions` grants full file and shell access, only run Archon i
 
 ## Git directory trust
 
-Archon's core and webhook clone handlers and worktree provider add clone destinations and worktree paths to the running user's global Git `safe.directory` configuration before checkout hooks or validation run Git in them. Git consults that list only for a repository owned by another user, so on POSIX Archon skips the grant for a path not created yet when the running user (other than root) owns its nearest existing parent. Repeated setup removes duplicate exact entries from the global config files; a required config-write failure stops setup.
+Archon's core and webhook clone handlers and worktree provider add clone destinations and worktree paths to the running user's global Git `safe.directory` configuration before checkout hooks or validation run Git in them. Git consults that list only for a repository owned by another user, so on POSIX Archon skips the grant for a path not created yet when the running user (other than root) owns its nearest existing parent. Repeated setup removes duplicate exact entries from the global config files. When two setups write the global config at once, the second waits for the first to release Git's config lock, for up to 30 seconds, and never removes it; a required config-write failure after that stops setup.
 
 Registering an existing local repository (Settings → Projects or `/register-project`) adds that exact path to the same list only when Git refuses it solely because another user owns it, as with a Docker bind mount. A path Git already accepts, or refuses for another reason (missing, unreadable, not a repository), gets no grant. Git matches the repository's top level, so register the repository root: a subdirectory of a repository owned by another user stays refused.
 
@@ -77,14 +77,16 @@ nodes:
 
   - id: implement
     prompt: "Fix the issues found"
-    denied_tools: [WebSearch, WebFetch]  # No internet access
+    denied_tools: [WebSearch, WebFetch]  # Blocks WebSearch and WebFetch only
 ```
 
 **How it works:**
 - `allowed_tools` is an allow list for the provider's tool filter. An empty list (`[]`) selects no built-in tools governed by that filter. A Claude node that declares `skills` keeps the `Skill` tool even then. On Copilot the filter covers MCP tools too, so `[]` also removes them.
-- `denied_tools` blocks listed tools within the provider's restriction boundary.
+- `denied_tools` blocks listed tools within the provider's restriction boundary. It removes only the named tools: denying `WebSearch` and `WebFetch` does not cut network access, because Bash and any other tool that can reach the network stay available.
 - If both are set on Claude, Pi or Copilot, `denied_tools` wins: a tool named in both lists is removed.
 - Support and tool names depend on the provider. See [Provider capabilities](/reference/provider-capabilities/#capabilities) for tool restriction support.
+
+Tool filtering is not a network boundary. To limit what a run can reach, use an execution environment that enforces it. On Claude, a node can set the [`sandbox:` option](/reference/workflow-language/#claude-sdk-advanced-options); Claude's [sandbox documentation](https://code.claude.com/docs/en/sandboxing) says which commands it confines and what runs outside it. A folder project's [container run](/reference/configuration/#container-isolation-folder-projects) takes a `network` setting. A worktree does not restrict the network.
 
 On Pi, the filter covers only `read`, `bash`, `edit`, `write`, `grep`, `find`, and `ls`. `allowed_tools: []` does not restrict user extension tools, and `denied_tools` cannot block them. Separately supplied Archon tools also remain available when added, including native tools such as `manage_run` and, when structured output is requested, `structured_output`. Extensions remain user-owned; remove or exclude unwanted extensions through Pi's native settings. See [Pi Extensions](/getting-started/ai-assistants/#extensions) for those controls and [workflow tool restrictions](/reference/workflow-language/#allowed_tools-and-denied_tools-for-tool-restrictions) for the full boundary.
 

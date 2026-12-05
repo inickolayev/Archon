@@ -71,7 +71,7 @@ The standing front of the pack, started by trigger bindings on issue and label e
 
 #### `archon-build-queue`
 
-The stage after intake. Each run builds one issue, the one `--input number=<n>` names, on that issue's item (`--item issue-<n>`), where the engine admits one build run at a time. The engine starts it when the issue's intake run ends with a build route, and `archon-build-pick` starts it for every other issue that waits. The run takes one round on the issue from a brief, and reads how the round ended. A round is `archon-ship` without its triage, since intake already triaged the item. A clear case acts on its own: the item is done when its pull request is reviewed Ready at its head, and a correctable finding or a stop the issue already answers leaves the item waiting for its next round, which the pick the engine starts when the run ends starts. An unclear one pauses as one attention item with the agent's recommendation and declared choices; the answer is written into the issue body as a dated "Current scope" section. [Build queue](/guides/sdlc-operations/#build-queue) covers rounds, the questions it asks and [work orders](/guides/sdlc-operations/#work-orders), which limit the pick to the items you approved.
+The stage after intake. Each run builds one issue, the one `--input number=<n>` names, on that issue's item (`--item issue-<n>`), where the engine admits one build run at a time. The engine starts it when the issue's intake run ends with a build route, and `archon-build-pick` starts it for every other issue that waits. The run takes one round on the issue from a brief, and reads how the round ended. A round is `archon-ship` without its triage, since intake already triaged the item. A clear case acts on its own: the item is done when its pull request is reviewed Ready at its head, and a correctable finding or a stop the issue already answers leaves the item waiting for its next round, which the pick the engine starts when the run ends starts. An unclear one ends the run with one ask on the item, with the agent's recommendation and declared choices; the answer starts the next run, which writes it into the issue body as a dated "Current scope" section. [Build queue](/guides/sdlc-operations/#build-queue) covers rounds, the questions it asks and [work orders](/guides/sdlc-operations/#work-orders), which limit the pick to the items you approved.
 
 **When to use it**: You want triaged issues worked to reviewed pull requests without answering every routine stop yourself. The pack's [setup guide](https://github.com/coleam00/Archon/blob/dev/.archon/workflows/sdlc/README.md#set-up-the-pack) runs it by hand and binds it.
 
@@ -227,22 +227,6 @@ archon metrics sdlc.tests_unprotective
 
 **What it produces**: Metric records on the node's output. Each judged pull request costs one judge run on the `large` tier. It changes no code.
 
-#### `archon-review-eval`
-
-One sample of the review bench, which measures a change to the review itself: a prompt, a lens or a model. The bench plants known defects into real merged changes and runs the shipped review and the simplify pass on each, in a sealed checkout with no later history, so a lens can find a defect only by reading the change. A separate judge run (`archon-review-eval-judge`, on the `large` tier) scores what each lens found.
-
-**When to use it**: You changed the review or want to compare models on it. The workflow is not meant to be run by hand: the bench script in the pack's source launches it, once per sample. It needs a source checkout of the pack and a case set, which the Archon repository keeps at `.archon/sdlc/eval/review/set.json`.
-
-```bash
-bun .archon/workflows/sdlc/review-eval/scripts/bench.ts run \
-  --set .archon/sdlc/eval/review/set.json --batch <case> \
-  --version <version.yaml> --judge <spec> --out <dir>
-```
-
-Each `--version` file names a label, the pack commit to run and the provider and model for each tier; pass several to compare them. `--judge` is the model that scores the samples. `--samples` repeats each case.
-
-**What it produces**: One line per sample in the output directory and a page per case comparing the versions, with each sample's cost. Every sample costs one full review run and one judge run. It records no metric and changes no code.
-
 ## Continuing a stage that ended not ready
 
 `archon-ship`, `archon-triage`, `archon-plan`, `archon-deliver` and `archon-review` never pause for a person when you run them yourself. Each ends with its outcome as the run's result. `archon workflow get <run-id>` shows whether it got there; `archon workflow get <run-id> --json` carries the stage's typed outcome, ready (delivered, for `archon-ship`) or not, in `terminal_record.returns.value`, and `archon workflow artifacts <run-id>` lists the reports that say why. To take one further, start it again in the same checkout with the original item and your note as the message, or repeat the `--input` that named the item, since a message that is only the note becomes the work:
@@ -252,6 +236,8 @@ archon workflow run archon-deliver --adopt <run-id> "#142: the flaky test is out
 ```
 
 [`--adopt`](/reference/cli/#continuing-an-existing-estate) starts the new run in the prior run's worktree and branch, so a delivery continues its pull request. The prior run's artifacts stay in the directory `archon workflow artifacts <run-id> --json` reports as `artifactsDir`: name a report by that path in your note. A review continues only from an input: pass `--input prior_report=<artifactsDir>/review/published/report.md` to `archon-deliver` or `archon-review`, or the first review reads the whole change again. The checkout must be at a commit that descends from the one that report reviewed. Repeat any other `--input` the first run had. `archon-triage` runs in the launch checkout and has no worktree to adopt, so run it again the same way without `--adopt`. The queues compose these same workflows and raise their own attention items when they need you.
+
+A stage you start with `--item <key>` is a step of that item, and nothing follows it by itself. When it completes, [`archon workflow attention`](/guides/workflow-triggers/#when-nothing-follows-a-run) lists the item as `stopped` with the stage's summary, after a success too: the next stage is yours to start. After `archon-ship` or `archon-deliver` delivered, that is the merge. Merge the pull request, then record it with [`archon workflow merged`](/reference/cli/#workflow-merged), and the item is done. One stage differs: an `archon-investigate` run that ends `refuted` ends the item, since no change is owed. A run started without `--item` is on no item and lists nothing.
 
 ## Summary
 
@@ -274,7 +260,6 @@ archon workflow run archon-deliver --adopt <run-id> "#142: the flaky test is out
 | `archon-metrics-prs` | Count factory PRs, their merge rate and review rounds | No | No |
 | `archon-metrics-test-value` | Count factory tests that protect nothing on their own merits | No | No |
 | `archon-metrics-test-value-calibrate` | Score the test-value judge against hand labels | No | No |
-| `archon-review-eval` | One sample of the review bench (launched by the bench script) | No | No |
 
 ## Workflows that no longer ship
 

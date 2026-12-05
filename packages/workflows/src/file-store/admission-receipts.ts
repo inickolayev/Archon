@@ -43,6 +43,8 @@ type ReceiptOperations = Pick<
   | 'completeStartBindingPreparation'
   | 'failStartBindingPreparation'
   | 'resetStartBindingPreparation'
+  | 'replaceStartBindingIntent'
+  | 'returnQueuedStartToPreparation'
 >;
 
 /** The file admission store's source receipts and the start bindings each one records. */
@@ -62,7 +64,12 @@ export function createReceiptOperations(
     item: z.infer<typeof bindingSchema>,
     requestId: string | null = null
   ): Promise<StartBindingInspection> {
-    const inspection = startBindingInspectionSchema.parse(item);
+    // Rejoin the overrides the stored document keeps beside the intent (see `bindingSchema`).
+    const { startOverrides, ...stored } = item;
+    const inspection = startBindingInspectionSchema.parse({
+      ...stored,
+      intent: item.intent && startOverrides ? { ...item.intent, startOverrides } : item.intent,
+    });
     const request = requestId ? await tx.request(requestId) : null;
     return {
       ...inspection,
@@ -102,18 +109,22 @@ export function createReceiptOperations(
           reason: input.reason ?? null,
           createdAt: new Date().toISOString(),
           bindings: [
-            ...input.bindings.map(intent => ({
-              receiptId: input.receipt.id,
-              bindingId: intent.bindingId,
-              bindingRevision: intent.bindingRevision,
-              hostId: intent.hostId,
-              status: 'pending' as const,
-              ownerId: null,
-              error: null,
-              forgeRefusal: null,
-              intent,
-              requestIds: [],
-            })),
+            ...input.bindings.map(intent => {
+              const { startOverrides, ...storedIntent } = intent;
+              return {
+                receiptId: input.receipt.id,
+                bindingId: intent.bindingId,
+                bindingRevision: intent.bindingRevision,
+                hostId: intent.hostId,
+                status: 'pending' as const,
+                ownerId: null,
+                error: null,
+                forgeRefusal: null,
+                intent: storedIntent,
+                startOverrides: startOverrides ?? null,
+                requestIds: [],
+              };
+            }),
             ...(input.evaluatedBindings ?? []).map(item => ({
               receiptId: input.receipt.id,
               bindingId: item.bindingId,
@@ -124,6 +135,7 @@ export function createReceiptOperations(
               error: item.reason,
               forgeRefusal: null,
               intent: null,
+              startOverrides: null,
               requestIds: [],
             })),
           ],
@@ -227,6 +239,14 @@ export function createReceiptOperations(
       write(async (tx, runs) => {
         const item = await tx.owned(input);
         if (!item?.intent) return null;
+        // A limit counts per item, and this store keeps no items: refused, never let through.
+        if (item.intent.limit !== undefined) {
+          const reason = `Start limit '${item.intent.limit.name}' counts starts per item, and the file store keeps no items.`;
+          item.status = 'rejected';
+          item.error = reason;
+          item.forgeRefusal = null;
+          return { status: 'refused' as const, reason };
+        }
         const result = await tx.admit(preparedBindingStart(item.intent, input), runs);
         item.status = 'complete';
         item.error = null;
@@ -249,6 +269,40 @@ export function createReceiptOperations(
         item.status = 'pending';
         item.ownerId = null;
         return true;
+      }),
+    replaceStartBindingIntent: input =>
+      write(async tx => {
+        const item = await tx.owned(input);
+        if (!item?.intent) return false;
+        // The recorded hand-off is kept, as the database store keeps its column.
+        const { checkoutFrom } = item.intent;
+        // So are the fire's choices: they sit on the binding (see `bindingSchema`), stay out
+        // of the intent an older binary parses strictly, and a file cannot set them — a
+        // rebuilt intent carries none of its own.
+        const { checkoutFrom: _replaced, startOverrides: _overrides, ...intent } = input.intent;
+        item.intent = checkoutFrom ? { ...intent, checkoutFrom } : intent;
+        item.bindingRevision = input.intent.bindingRevision;
+        item.hostId = input.intent.hostId;
+        return true;
+      }),
+    returnQueuedStartToPreparation: input =>
+      write(async tx => {
+        const row = await tx.request(input.requestId);
+        const item = await tx.binding(input);
+        if (row?.status !== 'queued' || !item?.requestIds.includes(row.id)) return null;
+        if (item.status !== 'complete')
+          throw new Error(
+            `Binding '${input.bindingId}' of receipt '${input.receiptId}' is not complete; request '${input.requestId}' stays queued`
+          );
+        // Withdrawn and dropped from the binding, so its next preparation is its one disposition.
+        row.status = 'withdrawn';
+        tx.documents[pathFor('requests', row.id)] = row;
+        const slot = await tx.slot(row.resource);
+        slot.queue = slot.queue.filter(id => id !== row.id);
+        item.requestIds = item.requestIds.filter(id => id !== row.id);
+        item.status = 'pending';
+        item.ownerId = null;
+        return row.launch;
       }),
   };
 }

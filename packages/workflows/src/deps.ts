@@ -81,10 +81,25 @@ export interface WorkflowMessageMetadata {
     | 'workflow_status'
     | 'workflow_dispatch_status'
     | 'isolation_context'
-    | 'workflow_result';
+    | 'workflow_result'
+    /** Marks where a chat reply the operator stopped was cut off. */
+    | 'chat_interrupted';
   segment?: 'new' | 'auto';
   workflowDispatch?: { workerConversationId: string; workflowName: string };
   workflowResult?: { workflowName: string; runId: string };
+  /**
+   * The message relays an agent node's own text, which the engine also records as
+   * `agent_message_chunk` provider events under `stepName`. A reader that shows those
+   * events can leave the message out instead of drawing the text twice. Engine notices,
+   * warnings and failures never carry it.
+   */
+  nodeText?: { stepName: string };
+  /**
+   * Every other engine send carries this instead of `nodeText`: the workflow engine stamps
+   * it on each message it sends, so a reader that finds either key knows the run marks its
+   * relays, and that an unmarked message is not one.
+   */
+  engineNotice?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -323,13 +338,14 @@ export interface WorkflowDeps {
   runEndedStarts?: (ended: RunEndedFacts) => Promise<RunEndedStarts>;
   /**
    * Optional: the checkout a run that completes leaving asks hands an asks-settled binding
-   * with `checkout: "asking-run"`, read before the completing write, which records it on
-   * the run for the settling of its asks, and keeps the run's worktree for it. Undefined
-   * when no such binding matches the run.
+   * with `checkout: "asking-run"`, or leaving waits that a wake binding its pack declares
+   * with `checkout: "waiting-run"` follows (`waits`), read before the completing write,
+   * which records it on the run for the start that follows, and keeps the run's worktree
+   * for it. Undefined when the run leaves only asks and no such binding matches it.
    * It throws when a binding it must read is unreadable, and the run then fails naming
    * the reason, as for `runEndedStarts`.
    */
-  asksCheckout?: (run: WorkflowRun) => Promise<AsksCheckout | undefined>;
+  asksCheckout?: (run: WorkflowRun, left: { waits: boolean }) => Promise<AsksCheckout | undefined>;
   /**
    * Optional: refuse a run before it starts when a run-ended binding its end could fire
    * is broken (a missing stage, an undeclared outcome or input), and likewise an

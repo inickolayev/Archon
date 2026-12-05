@@ -98,7 +98,7 @@ function tableRow(cells: readonly string[]): string {
 
 /** One line, with the table's separator escaped. */
 function cell(value: string): string {
-  return value.replace(/\s+/g, ' ').replaceAll('|', '\\|');
+  return withoutMentions(value.replace(/\s+/g, ' ').replaceAll('|', '\\|'));
 }
 
 /** A marked comment: the marker the upsert finds it by, and its body. */
@@ -179,7 +179,7 @@ function optionLine(option: { id: string; label?: string; does?: string }): stri
 export function renderAsk(ask: StoredItemAsk): TrackerComment {
   const commentMarker = marker('ask', ask.id);
   const ref = `ask:${ask.id}`;
-  const { question, context, options, recommendation } = ask.ask;
+  const { question, context, options, recommendation, no_recommendation } = ask.ask;
   return {
     marker: commentMarker,
     body: [
@@ -195,7 +195,11 @@ export function renderAsk(ask: StoredItemAsk): TrackerComment {
         option => `- \`${option.id}\`: ${line(option.does)} Cost: ${line(option.cost)}`
       ),
       '',
-      `Recommended: \`${recommendation.option}\`. ${line(recommendation.why)}`,
+      recommendation === null
+        ? no_recommendation === undefined
+          ? 'No recommendation: choose an option.'
+          : `No recommendation: ${line(no_recommendation)}`
+        : `Recommended: \`${recommendation.option}\`. ${line(recommendation.why)}`,
       '',
       `Answer with \`archon workflow answer --ref ${ref} --choose <option>\`, or in your own words with \`--choose other --text "<answer>"\`. Withdraw it with \`archon workflow answer --withdraw ${ref}\`.`,
       '',
@@ -242,12 +246,17 @@ export function renderResult(
 
 /** Free text as a Markdown quote, so its own lines cannot become structure. */
 function quote(text: string): string {
-  return text
+  return withoutMentions(text)
     .split(/\r?\n/)
     .map(textLine => `> ${textLine}`)
     .join('\n');
 }
 
 function line(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
+  return withoutMentions(text.replace(/\s+/g, ' ').trim());
+}
+
+/** Keep every free-text `@` from forming a mention, without interpreting Markdown. */
+function withoutMentions(text: string): string {
+  return text.replaceAll('@', '@\u200b');
 }

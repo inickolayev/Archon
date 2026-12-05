@@ -1,4 +1,4 @@
-/** GitHub pull request reads and the create, body edit and draft-state mutations. */
+/** GitHub pull request reads and the create, body edit, draft-state and close mutations. */
 
 import { z } from 'zod';
 import {
@@ -13,7 +13,15 @@ import {
 import type { PrRef, RepoRef } from '@archon/forge';
 import { GitHubError, githubRequest, location, repositoryPath, type Fetch } from './api';
 import { authorField, userSchema } from './actor';
-import { applied, failure, refused, unknown, unverified, type Submit } from './mutation-outcome';
+import {
+  applied,
+  failure,
+  refused,
+  unknown,
+  unreadable,
+  unverified,
+  type Submit,
+} from './mutation-outcome';
 
 const repoSchema = z.object({ full_name: z.string().min(1) });
 const pullSchema = z.object({
@@ -148,8 +156,8 @@ export async function createPullRequest(
   let observed: Pull;
   try {
     observed = await readPull(fetchImpl, token, { repo: request.repo, number: created.number });
-  } catch {
-    return unverified(request, 'Created pull request could not be read back', leaveBehind);
+  } catch (cause) {
+    return unreadable(request, 'Created pull request could not be read back', cause, leaveBehind);
   }
   const pr = prRecord(request.repo, observed);
   if (
@@ -199,8 +207,8 @@ export async function editPullRequestBody(
   let after: Pull;
   try {
     after = await readPull(fetchImpl, token, request.ref);
-  } catch {
-    return unverified(request, 'Updated pull request could not be read back', leaveBehind);
+  } catch (cause) {
+    return unreadable(request, 'Updated pull request could not be read back', cause, leaveBehind);
   }
   const pr = prRecord(request.ref.repo, after);
   return (after.body ?? '') === request.body
@@ -263,13 +271,61 @@ export async function setDraftState(
   let after: Pull;
   try {
     after = await readPull(fetchImpl, token, request.ref);
-  } catch {
-    return unverified(request, `${request.op} pull request could not be read back`, leaveBehind);
+  } catch (cause) {
+    return unreadable(
+      request,
+      `${request.op} pull request could not be read back`,
+      cause,
+      leaveBehind
+    );
   }
   const pr = prRecord(request.ref.repo, after);
   return pr.state === 'open' && pr.is_draft === draft
     ? applied(request, { changed: true, pr })
     : unverified(request, `${request.op} read-back did not match`, leaveBehind, { pr });
+}
+
+/** Closes without merging: the REST update never touches the head branch. */
+export async function closePullRequest(
+  request: Extract<ForgeMutationRequest, { op: 'pr.close' }>,
+  fetchImpl: Fetch,
+  token: string,
+  submit: Submit
+): Promise<ForgeResponse> {
+  const before = prRecord(request.ref.repo, await readPull(fetchImpl, token, request.ref));
+  if (before.state === 'merged') {
+    return refused(
+      request,
+      { kind: 'conflict', message: 'A merged pull request cannot be closed' },
+      before
+    );
+  }
+  if (before.state === 'closed') return applied(request, { changed: false, pr: before });
+
+  const { root, path } = location(request.ref.repo);
+  submit('submitted');
+  await githubRequest(
+    fetchImpl,
+    token,
+    `${root}/repos/${path}/pulls/${String(request.ref.number)}`,
+    { method: 'PATCH', body: JSON.stringify({ state: 'closed' }) },
+    () => {
+      submit('acknowledged');
+    }
+  );
+  const leaveBehind = 'the pull request may be closed';
+  let after: Pull;
+  try {
+    after = await readPull(fetchImpl, token, request.ref);
+  } catch (cause) {
+    return unreadable(request, 'Closed pull request could not be read back', cause, leaveBehind);
+  }
+  // prRecord reads a merged pull request as merged, so a merge that raced the
+  // close cannot pass as closed.
+  const pr = prRecord(request.ref.repo, after);
+  return pr.state === 'closed'
+    ? applied(request, { changed: true, pr })
+    : unverified(request, 'Pull request close read-back did not match', leaveBehind, { pr });
 }
 
 export async function handleGithubPrView(
@@ -293,6 +349,8 @@ export async function handleGithubPrView(
               merged_at: pull.merged_at,
               closed_at: pull.closed_at,
             },
+            // Before the merge GitHub's `merge_commit_sha` names a test merge, not a landing.
+            merge_commit: pull.merged ? (pull.merge_commit_sha ?? null) : null,
           }
         : null,
     },

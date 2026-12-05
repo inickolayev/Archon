@@ -1,14 +1,13 @@
 /**
-/**
  * The text of an item read (`workflow runs --item`): its runs, its starts waiting to start
  * and its refused starts, links, open questions, and answers with rulings, each oldest
  * first. Built from the same `ItemRead` that `--json` prints.
  */
 import { describeInstallHold } from '@archon/workflows/schemas/resource-start';
+import { describeRunLimit, fullRunLimit } from '@archon/workflows/schemas/run-limit';
 import type {
   ItemAnswer,
   ItemHeldBehind,
-  ItemHeldStart,
   ItemQueuedStart,
   ItemRead,
   ItemReadLink,
@@ -16,7 +15,9 @@ import type {
   ItemSkippedStart,
 } from '@archon/workflows/item-read';
 import { describeOperatorPause } from '@archon/workflows/schemas/operator-pause';
+import type { ItemHeldStart } from '@archon/workflows/schemas/item-held-start';
 import { landingSourceText } from '@archon/workflows/item-landing';
+import { prioritySourceText } from './workflow-priority';
 import { answererText, attentionItemLines } from './workflow-attention-text';
 
 /** A recorded time to the minute, or the stored text when it does not parse. */
@@ -133,6 +134,12 @@ function runLines(run: ItemRun): string[] {
       `            result: archon workflow get ${run.id} --json${holds ? `, ${holds}` : ''}`
     );
   else if (holds) lines.push(`            result: ${holds}`);
+  if (run.changeSize) {
+    const { files, added, removed, base, commit } = run.changeSize;
+    lines.push(
+      `            change: ${files} file${files === 1 ? '' : 's'}, +${added} -${removed} at ${commit.slice(0, 12)} from ${base.slice(0, 12)}`
+    );
+  }
   if (run.operatorPause) lines.push(`            ${describeOperatorPause(run.operatorPause)}`);
   if (run.awaitingExecution)
     lines.push(`            ${awaitingExecutionText(run.awaitingExecution)}`);
@@ -147,43 +154,110 @@ function runLines(run: ItemRun): string[] {
 }
 
 /**
- * One start waiting for capacity. The request id prints in full: it is what
- * `archon trigger inspect` and `archon trigger withdraw` take.
+ * Which drain will try a start waiting on `hostId`. A CLI run end and each `workflow wake`
+ * pass drain the hosts this install's trigger files name (`served`). Any other host is
+ * another machine's, whose own drain tries it, except the host of a label start: a wake
+ * watcher that observes the label drains it on each pass while the label is on the item.
+ * A drain admits a start only once its slot, checkout and item are free, so the text never
+ * promises that one admits it at once.
  */
-function queuedLines(start: ItemQueuedStart): string[] {
+export function admittedByText(hostId: string, served: ReadonlySet<string>): string {
+  return served.has(hostId)
+    ? `admitted once its slot, checkout and item are free, at the next run end on this install or the wake watcher's next pass (archon workflow wake --watch); archon trigger drain --host ${hostId} tries again now`
+    : `no trigger file on this install names host ${hostId}; for a start from an observed label, the wake watcher's next pass tries it while the label is on the item (archon workflow wake --watch), otherwise that host's own drain does (archon trigger drain --host ${hostId} where it runs)`;
+}
+
+/**
+ * One start waiting for capacity. The request id prints in full: it is what
+ * `archon trigger inspect` and `archon trigger withdraw` take. Under the install hold
+ * nothing is admitted, which the section already says, so no admitter is named.
+ */
+function queuedLines(
+  start: ItemQueuedStart,
+  runLimit: ItemRead['runLimit'],
+  served: ReadonlySet<string>,
+  held: boolean
+): string[] {
   const waits =
-    start.ahead === 0
-      ? `next for a free slot on host ${start.hostId}`
-      : `${String(start.ahead)} ahead on host ${start.hostId}`;
+    start.waitsForRunLimit && runLimit
+      ? `waits for the run limit (${describeRunLimit(runLimit)}) on host ${start.hostId}`
+      : start.ahead === 0
+        ? `next for a free slot on host ${start.hostId}`
+        : `${String(start.ahead)} ahead on host ${start.hostId}`;
   const lines = [
     `  ${start.requestId}  ${start.workflow ?? '(launch unreadable)'}  on ${start.resource}, ${waits}, queued ${minute(start.queuedAt)}`,
   ];
   if (start.heldBehind) lines.push(...heldBehindLines('waits behind', start.heldBehind));
+  // Admission keeps queue order: nothing admits it while an unreadable request is ahead.
+  if (start.blockedBy !== null)
+    lines.push(
+      `            not admitted while request ${start.blockedBy} ahead of it cannot be read; withdraw that one: archon trigger withdraw ${start.blockedBy}`
+    );
+  else if (!held) lines.push(`            ${admittedByText(start.hostId, served)}`);
   return lines;
 }
 
-function heldLine(start: ItemHeldStart): string {
-  return `  receipt ${start.receiptId}  ${start.workflow ?? '(binding unreadable)'}  binding ${start.bindingId}, received ${minute(start.receivedAt)}, waits for the install hold`;
+/** A start not yet prepared: kept by the install hold, or waiting for its host's drain. */
+function heldLines(start: ItemHeldStart, served: ReadonlySet<string>, held: boolean): string[] {
+  const head = `  receipt ${start.receiptId}  ${start.workflow ?? '(binding unreadable)'}  binding ${start.bindingId}, received ${minute(start.receivedAt)}`;
+  if (held) return [`${head}, waits for the install hold`];
+  if (start.hostId === null)
+    return [`${head}, names no host; archon trigger inspect ${start.receiptId} shows it`];
+  return [
+    `${head}, waits to be prepared on host ${start.hostId}`,
+    `            ${admittedByText(start.hostId, served)}`,
+  ];
 }
 
 /**
- * The item's starts with no run: those waiting to start, held ones first, then any that
- * were refused.
+ * The item's starts with no run: those waiting to start, unprepared ones first, then any
+ * that were refused.
  */
-function startSectionLines(read: ItemRead): string[] {
+function startSectionLines(read: ItemRead, served: ReadonlySet<string>): string[] {
   const lines = ['', 'Waiting to start:'];
   if (read.hold)
     lines.push(
       `  New runs are held on this install (${describeInstallHold(read.hold)}); nothing starts until archon hold lift.`
     );
-  for (const start of read.held) lines.push(heldLine(start));
-  if (read.queued.length === 0 && read.held.length === 0) lines.push('  none');
-  for (const start of read.queued) lines.push(...queuedLines(start));
+  const full = fullRunLimit(read.runLimit);
+  if (full)
+    lines.push(
+      `  The run limit is full (${describeRunLimit(full)}); nothing new starts until a run ends.`
+    );
+  const held = read.hold !== null;
+  for (const start of read.held) lines.push(...heldLines(start, served, held));
+  const unplaced = read.degraded.flatMap(report =>
+    report.reason === 'held_start_unplaced' ? [report] : []
+  );
+  for (const start of unplaced)
+    lines.push(
+      `  ${start.workflow ?? 'A trigger start'} (receipt ${start.receiptId}) names this item's key, but its project is unknown: ${start.message}`
+    );
+  if (read.queued.length === 0 && read.held.length === 0 && unplaced.length === 0)
+    lines.push('  none');
+  for (const start of read.queued) lines.push(...queuedLines(start, read.runLimit, served, held));
   if (read.skipped.length > 0) {
     lines.push('', 'Refused starts:');
     for (const start of read.skipped) lines.push(...skippedLines(start));
   }
+  if (read.startLimits.length > 0) {
+    lines.push('', 'Start limits:');
+    for (const limit of read.startLimits) lines.push(startLimitLine(limit));
+  }
   return lines;
+}
+
+/** One binding's start limit on the item; at 0 left its next start is refused. */
+function startLimitLine(limit: ItemRead['startLimits'][number]): string {
+  const allowed = limit.starts + limit.granted;
+  const granted = limit.granted === 0 ? '' : ` (${String(limit.granted)} granted)`;
+  const since =
+    limit.since === null ? '' : `, since ${limit.resetOn ?? 'the reset'} ${minute(limit.since)}`;
+  const left =
+    limit.left === 0
+      ? 'reached: its next start is refused until a grant or a reset'
+      : `${String(limit.left)} left`;
+  return `  ${limit.name}: ${String(limit.used)} of ${String(allowed)} starts${granted}${since}; ${left}`;
 }
 
 /**
@@ -222,30 +296,102 @@ function waitLines(read: ItemRead): string[] {
   if (read.waits.length === 0) return ['  none'];
   return read.waits.map(
     wait =>
-      `  '${wait.event}' about ${wait.about}, since ${minute(wait.waitingSince)}, ${wait.overdue ? 'overdue since' : 'due'} ${minute(wait.deadline)} (left by ${wait.workflow} run ${wait.runId.slice(0, 8)})`
+      `  '${wait.event}' about ${wait.about}${wait.subject === null ? '' : ` on ${wait.subject.kind} ${String(wait.subject.number)}`}, since ${minute(wait.waitingSince)}, ${wait.overdue ? 'overdue since' : 'due'} ${minute(wait.deadline)} (left by ${wait.workflow} run ${wait.runId.slice(0, 8)})`
   );
 }
 
-/** The facts under the item's name: its merge and the branch it lands on. */
+/** Another item's key, qualified by its project when that is not the read item's. */
+function otherItemName(read: ItemRead, item: ItemRead['item']): string {
+  return item.projectKey === read.item.projectKey ? item.key : `${item.projectKey}/${item.key}`;
+}
+
+/**
+ * A work order's state and the members it names: those open, or those whose state cannot be
+ * told. Each member part that could not be read gets its own line, whatever the state.
+ */
+function workOrderLines(read: ItemRead): string[] {
+  const order = read.workOrder;
+  if (order === null) return [];
+  const name = (item: ItemRead['item']) => otherItemName(read, item);
+  const keys = (state: (typeof order.members)[number]['state']) =>
+    order.members.filter(member => member.state === state).map(({ item }) => name(item));
+  const total = String(order.members.length);
+  const lines: string[] = [];
+  switch (order.state) {
+    case 'open': {
+      const open = keys('open');
+      lines.push(
+        `Work order: open, ${String(open.length)} of ${total} members open: ${open.join(', ')}`
+      );
+      break;
+    }
+    case 'done':
+      lines.push(`Work order: done, all ${total} members merged, ended or done`);
+      break;
+    case 'unknown': {
+      const unknown = keys('unknown');
+      lines.push(
+        unknown.length > 0
+          ? `Work order: unknown, the state of member(s) cannot be told: ${unknown.join(', ')}`
+          : 'Work order: unknown, a link of this item could not be read'
+      );
+    }
+  }
+  const part = { merge_unreadable: 'merge', end_unreadable: 'end', link_unreadable: 'link' };
+  for (const report of read.degraded)
+    if (report.reason === 'member_unreadable')
+      lines.push(
+        `  The ${part[report.report.reason]} recorded on member ${name(report.member)} could not be read.`
+      );
+  return lines;
+}
+
+/**
+ * The items this one depends on, with their states. It states the links only: whether the
+ * item waits is for attention to say, since a running or ended item depends on them too.
+ */
+function dependsOnLines(read: ItemRead): string[] {
+  if (read.dependsOn.length === 0) return [];
+  const deps = read.dependsOn.map(dep => `${otherItemName(read, dep.item)} (${dep.state})`);
+  return [`Depends on: ${deps.join(', ')}`];
+}
+
+/**
+ * The facts under the item's name: its end, its merge, its work order, what it depends on
+ * and the branch it lands on.
+ */
 function itemFactLines(read: ItemRead): string[] {
   const lines: string[] = [];
+  if (read.ended !== null)
+    lines.push(
+      `Ended ${minute(read.ended.at)}${answererText(read.ended.by)} via ${read.ended.via}: ${read.ended.reason}`
+    );
+  if (read.degraded.some(report => report.reason === 'end_unreadable'))
+    lines.push('The end recorded on this item could not be read.');
   if (read.merged !== null) lines.push(`Merged ${minute(read.merged.at)}: ${read.merged.change}`);
   if (read.degraded.some(report => report.reason === 'merge_unreadable'))
     lines.push('The merge recorded on this item could not be read.');
+  lines.push(...workOrderLines(read), ...dependsOnLines(read));
   if (read.landing !== null)
     lines.push(`Lands on: ${read.landing.branch} (${landingSourceText(read.landing)})`);
+  if (read.priority !== null) lines.push(`Priority: ${prioritySourceText(read.priority)}`);
   for (const report of read.degraded)
     if (report.reason === 'landing_unresolved') lines.push(`Lands on: unknown. ${report.message}`);
   return lines;
 }
 
-/** The item read as lines a terminal prints, each section saying `none` when empty. */
-export function itemReadLines(read: ItemRead): string[] {
-  const lines = [`Item ${read.item.key} (${read.item.projectKey})`, ...itemFactLines(read)];
+/**
+ * The item read as lines a terminal prints, each section saying `none` when empty.
+ * `served` are the hosts this install drains (`installHosts`), which decide what a waiting
+ * start is told admits it.
+ */
+export function itemReadLines(read: ItemRead, served: ReadonlySet<string>): string[] {
+  const title = read.item.title == null ? '' : `: ${read.item.title}`;
+  const lines = [`Item ${read.item.key} (${read.item.projectKey})${title}`, ...itemFactLines(read)];
   lines.push('', 'Runs:');
   if (read.runs.length === 0) lines.push('  none');
   for (const run of read.runs) lines.push(...runLines(run));
-  lines.push(...startSectionLines(read));
+  lines.push(...startSectionLines(read, served));
   lines.push('', 'Links:');
   // Active links first; an ended one stays readable below them.
   const active = read.links.filter(link => link.ended === null);

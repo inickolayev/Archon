@@ -53,6 +53,7 @@ beforeEach(() => {
       }),
     ],
     nodes: [...detailFixture.run.nodes, { node_id: 'other', state: 'completed' }],
+    knownPaths: detailFixture.run.known_paths,
   });
   set(K.artifacts('run-1'), []);
   globalThis.fetch = Object.assign(
@@ -205,6 +206,7 @@ test('graph node clicks select Log and that node together in one history entry',
     run: { ...toRun(detailFixture.run), projectId: 'project-1' },
     events: detailFixture.events.map(toRunEvent),
     nodes: detailFixture.run.nodes,
+    knownPaths: detailFixture.run.known_paths,
   });
   set(K.project('project-1'), {
     id: 'project-1',
@@ -214,6 +216,7 @@ test('graph node clicks select Log and that node together in one history entry',
     defaultBranch: null,
     repositoryUrl: null,
     lastSyncedAt: null,
+    itemPacks: [],
   } satisfies Project);
   set('workflow-graph:review:/project', [
     { id: 'outcome', kind: 'prompt', dependsOn: [] },
@@ -269,6 +272,7 @@ function seedGraph(state: 'pending' | 'completed' | 'failed' = 'pending'): void 
     run: { ...toRun(detailFixture.run), projectId: 'project-1' },
     events: detailFixture.events.map(toRunEvent),
     nodes: [...detailFixture.run.nodes, { node_id: 'verify', state }],
+    knownPaths: detailFixture.run.known_paths,
   });
   set(K.project('project-1'), {
     id: 'project-1',
@@ -278,6 +282,7 @@ function seedGraph(state: 'pending' | 'completed' | 'failed' = 'pending'): void 
     defaultBranch: null,
     repositoryUrl: null,
     lastSyncedAt: null,
+    itemPacks: [],
   } satisfies Project);
   set('workflow-graph:review:/project', [
     { id: 'outcome', kind: 'prompt', dependsOn: [] },
@@ -336,6 +341,7 @@ test.each(['link', 'graph click'])(
           }),
         ],
         nodes: [...detailFixture.run.nodes, { node_id: 'verify', state: 'completed' }],
+        knownPaths: detailFixture.run.known_paths,
       });
     });
     expect(query().get('node')).toBe('verify');
@@ -380,6 +386,7 @@ test('the node named all is distinct from all nodes across graph, log, history a
       toRunEvent({ ...detailFixture.events[0], id: 'all-event', step_name: 'all' }),
     ],
     nodes: [...detailFixture.run.nodes, { node_id: 'all', state: 'completed' }],
+    knownPaths: detailFixture.run.known_paths,
   });
   localStorage.setItem(viewKey, 'graph');
   await open(base);

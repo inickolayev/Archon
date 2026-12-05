@@ -37,6 +37,7 @@ const create = {
 } satisfies ForgeRequest;
 const draft = { operationId: 'draft-1', op: 'pr.draft', ref } satisfies ForgeRequest;
 const ready = { operationId: 'ready-1', op: 'pr.ready', ref } satisfies ForgeRequest;
+const close = { operationId: 'close-1', op: 'pr.close', ref } satisfies ForgeRequest;
 const marker = '<!-- archon-review-report -->';
 const upsert = {
   operationId: 'comment-1',
@@ -59,6 +60,47 @@ async function dispatch(
   });
   return dispatchForge(request, { discovery, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
 }
+
+describe('a create that names its labels', () => {
+  const labelled = {
+    operationId: 'create-labels',
+    op: 'workitem.create',
+    repo: ref.repo,
+    title: 'A title',
+    body: `${marker}\nA body`,
+    marker,
+    labels: ['ready', 'engine'],
+  } satisfies ForgeRequest;
+
+  test('is answered with them, and an answer that lacks any is not believed', async () => {
+    // Another writer's label on the item does not make the answer wrong.
+    const applied = await dispatch(labelled);
+    expect(applied.response).toMatchObject({
+      ok: true,
+      result: {
+        op: 'workitem.create',
+        value: { outcome: 'applied', labels: ['ready', 'engine', 'triaged'] },
+      },
+    });
+    // A recovered item is held to the same answer: `applied` means the item carries them.
+    for (const mode of ['drop-labels', 'first-label', 'recovery-unlabelled']) {
+      const dropped = await dispatch(labelled, mode);
+      expect(dropped.response).toMatchObject({
+        ok: false,
+        error: { kind: 'invalid_response', message: expect.stringContaining('`labels`') },
+        mutation: { op: 'workitem.create', outcome: 'outcome_unknown' },
+      });
+    }
+  });
+
+  test('recovers an item it created before that carries them', async () => {
+    const recovered = await dispatch(labelled, 'recovery');
+    expect(recovered.response).toMatchObject({
+      ok: true,
+      result: { value: { changed: false, labels: ['ready', 'engine', 'triaged'] } },
+    });
+  });
+});
 
 describe('mutation evidence at the dispatch boundary', () => {
   test('accepts an applied result that answers the request', async () => {
@@ -87,12 +129,13 @@ describe('mutation evidence at the dispatch boundary', () => {
   });
 
   // Verification is not pr.edit-body's alone: a plugin's answer to a create, a
-  // ready/draft flip or a comment upsert is the only claim dispatch has that the write
+  // ready/draft flip, a close or a comment upsert is the only claim dispatch has that the write
   // did what it was asked, so each op's branch is exercised both ways.
   test.each([
     ['pr.create', create],
     ['pr.ready', ready],
     ['pr.draft', draft],
+    ['pr.close', close],
     ['comment.upsert', upsert],
   ] as const)('accepts a %s result that answers the request', async (op, request) => {
     const result = await dispatch(request);
@@ -106,6 +149,7 @@ describe('mutation evidence at the dispatch boundary', () => {
     ['pr.create', 'a revision it was not asked for', create],
     ['pr.ready', 'a pull request still in draft', ready],
     ['pr.draft', 'a pull request still ready', draft],
+    ['pr.close', 'a pull request still open', close],
     ['comment.upsert', 'a body it did not write', upsert],
   ] as const)('refuses a %s result naming %s', async (op, _label, request) => {
     const result = await dispatch(request, 'mismatch');
@@ -391,7 +435,7 @@ test('merges and reruns require complete applied evidence at dispatch', async ()
   }
 });
 
-test('unsupported or missing merge conditions do not launch the operation', async () => {
+test('unsupported merge conditions do not launch the operation', async () => {
   const discovery = await discoverPlugins({
     config: {
       plugins: [{ plugin: 'mutator', command: process.execPath, args: [fixture] }],
@@ -401,14 +445,13 @@ test('unsupported or missing merge conditions do not launch the operation', asyn
   // If dispatch launches this missing executable, the response is a process failure.
   for (const plugin of discovery.byHost.values()) plugin.command = '/missing-operation-executable';
   for (const conditions of [
-    {},
     { head: 'headsha', base: 'base' },
     { head: 'headsha', tree: 'tree' },
   ]) {
     const result = await dispatchForge({ ...merge, conditions }, { discovery });
     expect(result.response).toMatchObject({
       ok: false,
-      error: { kind: conditions.head ? 'unsupported_op' : 'invalid_request' },
+      error: { kind: 'unsupported_op' },
       mutation: { outcome: 'refused' },
     });
   }

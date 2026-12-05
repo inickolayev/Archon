@@ -14,6 +14,9 @@ import { resolveWorkflowName } from './router';
 
 export const PACK_SHARED_DIRECTORY = '.shared';
 
+export const PACK_SHARED_COMMANDS_PATH = `${PACK_SHARED_DIRECTORY}/commands`;
+export const PACK_SHARED_SCHEMAS_PATH = `${PACK_SHARED_DIRECTORY}/schemas`;
+
 /**
  * A pack's shared scripts, relative to the pack root. A workflow's named script that its
  * own `scripts/` does not hold resolves here, so several workflows of a pack can run one
@@ -116,6 +119,11 @@ function qualifyNodeResources(
   if (isAgentNode(node) && node.source.kind === 'command') {
     node.source.name = qualifyResourceReference(node.source.name, owner);
   }
+  if (isAgentNode(node)) {
+    for (const tool of Object.values(node.tools ?? {})) {
+      tool.script = qualifyResourceReference(tool.script, owner);
+    }
+  }
   if (isExecNode(node) && node.runtime !== 'sh' && isNamedScript(node.script)) {
     node.script = qualifyResourceReference(node.script, owner);
   }
@@ -138,8 +146,10 @@ export function qualifyWorkflowResources(
 /**
  * Rewrite an installed pack workflow's references to workflows of the same pack from
  * their authored `name:` to their qualified discovery identity: `include:` targets
- * (a fan-out's too) and `workflow:` targets. Public identities take precedence over
- * authored aliases, including other packs' entrypoints and targets that failed to load.
+ * (a fan-out's too), `workflow:` targets, and inputs' `result_of`, since a run is stored
+ * under the qualified name. A name the pack does not hold is left as written. Public
+ * identities take precedence over authored aliases, including other packs' entrypoints
+ * and targets that failed to load.
  * Cross-pack includes still fail in the pack's own name map; child runs resolve
  * through the catalog.
  *
@@ -181,5 +191,8 @@ export function qualifyPackReferences(
     }
   };
   visit(workflow.nodes);
+  for (const spec of Object.values(workflow.inputs ?? {})) {
+    if (spec.result_of !== undefined) spec.result_of = resolve(spec.result_of) ?? spec.result_of;
+  }
   return { supportChildren, ambiguousReferences: [...ambiguousReferences] };
 }

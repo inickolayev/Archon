@@ -5,12 +5,11 @@
  * run's own permission rule. For an ask a completed run left, it is the ask's answer,
  * held to the rule of the run that left it; an ask can also be withdrawn.
  */
+import { askIdOfRef, waitRunIdOfRef } from '@archon/workflows/attention-item-refs';
 import {
-  askIdOfRef,
   isHeldByRun,
   leftByRun,
   readAttentionQueueItemByRef,
-  waitRunIdOfRef,
   type AskQueueItem,
   type AttentionQueueItem,
   type AttentionQueueItemWithoutRun,
@@ -32,6 +31,7 @@ import { RunActionForbiddenError, type RunActor } from './run-authorization';
 import {
   AttentionAnswerInvalidError,
   expectedGateForOccurrence,
+  RecommendationRefusedError,
   type AttentionAnswerRequest,
   type WorkflowOperations,
 } from './workflow-operations';
@@ -65,7 +65,15 @@ export type AttentionItemAnswerResult =
       kind: 'takes_no_answer';
       item: Extract<
         AttentionQueueItem,
-        { kind: 'usage_limit' | 'unreadable' | 'owner_lost' | 'overdue_wait' }
+        {
+          kind:
+            | 'usage_limit'
+            | 'unreadable'
+            | 'owner_lost'
+            | 'overdue_wait'
+            | 'stopped'
+            | 'no_waker';
+        }
       >;
     }
   /**
@@ -131,6 +139,41 @@ export async function answerPermission(
   const runId = isHeldByRun(item) ? item.run.id : leftByRun(item)?.runId;
   if (runId === undefined)
     return { kind: 'refused', reason: 'Nothing holds this item, so nobody can answer it.' };
+  return runPermission(deps, runId, actor);
+}
+
+/**
+ * `item` as `actor` may see it, with the run whose rule lets them, or undefined when they may
+ * see none of it. The install's `no_waker` item names other users' runs too, so it keeps only
+ * the continuations whose run the actor may act on; any other item is seen whole by whoever
+ * may answer it.
+ */
+export async function visibleAttentionItem(
+  deps: AttentionItemDeps,
+  item: AttentionQueueItem,
+  actor: RunActor
+): Promise<{ item: AttentionQueueItem; run: WorkflowRun } | undefined> {
+  if (item.kind !== 'no_waker') {
+    const permission = await answerPermission(deps, item, actor);
+    return permission.kind === 'allowed' ? { item, run: permission.run } : undefined;
+  }
+  const continuations: typeof item.continuations = [];
+  let run: WorkflowRun | undefined;
+  for (const continuation of item.continuations) {
+    const permission = await runPermission(deps, continuation.runId, actor);
+    if (permission.kind === 'refused') continue;
+    continuations.push(continuation);
+    run ??= permission.run;
+  }
+  return run === undefined ? undefined : { item: { ...item, continuations }, run };
+}
+
+/** Whether `actor` may answer for run `runId`: whoever started it, or an admin. */
+async function runPermission(
+  deps: AttentionItemDeps,
+  runId: string,
+  actor: RunActor
+): Promise<AnswerPermission> {
   const run = await deps.queue.store.getWorkflowRun(runId);
   if (run === null)
     return {
@@ -162,13 +205,14 @@ export async function answerAttentionItem(
   if (askId !== undefined) return answerAsk(deps, askId, answer, actor, via);
   const read = await readAttentionQueueItemByRef(deps.queue, ref);
   if (read.kind === 'unknown' || read.kind === 'none') return read;
-  const { item } = read;
-  const permission = await answerPermission(deps, item, actor);
-  if (permission.kind === 'refused') return { kind: 'unknown' };
-  // An overdue wait is closed by its event, a new run of its workflow, or a withdrawal.
-  if (item.kind === 'overdue_wait') return { kind: 'takes_no_answer', item };
+  const visible = await visibleAttentionItem(deps, read.item, actor);
+  if (visible === undefined) return { kind: 'unknown' };
+  const { item, run: holder } = visible;
+  // An overdue wait is closed by its event, a new run of its workflow, or a withdrawal;
+  // a stopped item by any new run on the item; due continuations by a waker passing.
+  if (item.kind === 'overdue_wait' || item.kind === 'stopped' || item.kind === 'no_waker')
+    return { kind: 'takes_no_answer', item };
   if (!isHeldByRun(item)) return { kind: 'unknown' };
-  const holder = permission.run;
   if (read.kind === 'moved') return read;
   if (item.kind === 'usage_limit' || item.kind === 'unreadable' || item.kind === 'owner_lost')
     return { kind: 'takes_no_answer', item };
@@ -207,6 +251,16 @@ async function answerableAsk(
   return permission.kind === 'allowed' ? { ask, item } : undefined;
 }
 
+/** The option `ask` recommends, as an answer accepting the recommendation chooses it. */
+function recommendedAskOption(ask: StoredItemAsk, item: AskQueueItem): string {
+  if (ask.ask.recommendation === null)
+    throw new RecommendationRefusedError(
+      'none_recorded',
+      `Ask ${item.ref} has no recommendation to accept. Choose one of its options.`
+    );
+  return ask.ask.recommendation.option;
+}
+
 async function answerAsk(
   deps: AttentionItemDeps,
   askId: string,
@@ -218,7 +272,7 @@ async function answerAsk(
   if (found === undefined) return { kind: 'unknown' };
   const { ask, item } = found;
   const text = request.text ?? '';
-  const choose = 'recommended' in request ? [ask.ask.recommendation.option] : request.choose;
+  const choose = 'recommended' in request ? [recommendedAskOption(ask, item)] : request.choose;
   const problem = attentionAnswerProblem(item, { choose, text });
   if (problem !== undefined) throw new AttentionAnswerInvalidError(`Ask ${item.ref} ${problem}`);
   const [decision = ''] = choose;

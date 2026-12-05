@@ -30,6 +30,7 @@ const OPS = [
   'pr.edit-body',
   'pr.ready',
   'pr.draft',
+  'pr.close',
   'comment.upsert',
   'pr.merge',
   'checks.rerun',
@@ -194,6 +195,7 @@ else {
       return answer(repo, { pr: { ...pr, head_revision: 'another-revision' } });
     if (input.op === 'pr.ready' || input.op === 'pr.draft')
       return answer(ref, { pr: { ...pr, is_draft: !pr.is_draft } });
+    if (input.op === 'pr.close') return answer(ref, { pr });
     if (input.op === 'comment.upsert')
       return answer(ref, { comment: { ...comment, bodyDigest: digest('something else') } });
     if (input.op === 'workitem.comment.upsert')
@@ -272,19 +274,29 @@ else {
   };
   const replies = {
     ...readHandlers,
-    'workitem.create': () =>
-      answer(repo, {
-        changed: mode !== 'recovery',
+    'workitem.create': () => {
+      const recovery = mode === 'recovery' || mode === 'recovery-unlabelled';
+      return answer(repo, {
+        changed: !recovery,
         workitem: {
           ref: { repo, number: ref.number },
           kind: 'issue',
           url: `https://forge.example/${repo.path}/issues/${String(ref.number)}`,
-          state: mode === 'recovery' ? 'closed' : 'open',
+          state: recovery ? 'closed' : 'open',
         },
+        // The item as read back: the requested labels plus one another writer added, all of
+        // them dropped, or only the first.
+        ...(input.labels && mode !== 'drop-labels' && mode !== 'recovery-unlabelled'
+          ? {
+              labels:
+                mode === 'first-label' ? input.labels.slice(0, 1) : [...input.labels, 'triaged'],
+            }
+          : {}),
         markerDigest: digest(input.marker ?? ''),
-        titleDigest: digest(mode === 'recovery' ? 'edited' : (input.title ?? '')),
-        bodyDigest: digest(mode === 'recovery' ? 'edited' : (input.body ?? '')),
-      }),
+        titleDigest: digest(recovery ? 'edited' : (input.title ?? '')),
+        bodyDigest: digest(recovery ? 'edited' : (input.body ?? '')),
+      });
+    },
     'workitem.labels.set': () =>
       answer(ref, {
         workitem: {
@@ -347,6 +359,7 @@ else {
     'pr.create': () => answer(repo, { pr }),
     'pr.ready': () => answer(ref, { pr }),
     'pr.draft': () => answer(ref, { pr }),
+    'pr.close': () => answer(ref, { pr: { ...pr, state: 'closed' } }),
     'comment.upsert': () => answer(ref, { comment }),
     'workitem.comment.upsert': () => answer(ref, { workitem: subject, comment }),
     'workitem.close': () =>

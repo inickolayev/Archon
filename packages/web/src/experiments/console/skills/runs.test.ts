@@ -56,11 +56,22 @@ describe('run responses', () => {
   test('listRuns retains dashboard enrichment without a terminal record', async () => {
     const { terminal_record, ...dashboardRun } = detailFixture.run;
     void terminal_record;
+    const progress: components['schemas']['RunProgress'] = {
+      steps: [{ node_id: 'a', state: 'running' }],
+      silent_by_design: false,
+      last_observed_at: '2026-11-27T10:00:00.000Z',
+      last_message: null,
+      branch: 'archon/task-1',
+      base_branch: 'dev',
+    };
     const response: components['schemas']['DashboardRunsResponse'] = {
       runs: [
         {
           ...dashboardRun,
           codebase_name: 'Archon',
+          progress,
+          item_key: 'crusader/crusader-engine#138',
+          item_title: '#138 Tune the engine',
           platform_type: 'cli',
           worker_platform_id: null,
           parent_platform_id: null,
@@ -80,6 +91,9 @@ describe('run responses', () => {
     const result = await listRuns();
     expect(result.runs[0]).toMatchObject({
       projectName: 'Archon',
+      itemKey: 'crusader/crusader-engine#138',
+      itemTitle: '#138 Tune the engine',
+      progress,
       origin: 'cli',
       activeNodes: ['a', 'b'],
       workerPlatformId: null,
@@ -185,6 +199,7 @@ test('attention list keeps asks no run holds apart from run items, with refusals
     asks: [ask],
     answerRefusals: { 'ask:a1': 'No.' },
     itemIds: new Set(['item-1', 'item-2']),
+    refs: new Set([ask.ref, 'run-1:pause-1']),
     degraded: [],
   });
 });
@@ -196,6 +211,7 @@ test('attention list keeps a lost-owner item holder, which has no paused run row
       ref: 'holder-1',
       project: { key: 'p', codebaseId: 'cb-1', name: 'demo' },
       item: { id: 'i-1', projectKey: 'p', key: 'issue-1' },
+      priority: false,
       revision: 1,
       labels: {},
       pausedAt: null,
@@ -218,6 +234,7 @@ test('attention list keeps a lost-owner item holder, which has no paused run row
       projectName: 'demo',
       itemKey: 'issue-1',
       observedStatus: 'running',
+      start: null,
     },
   ]);
 });

@@ -1,13 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import { readItem, readItemOfRun, type ItemReadSource } from './item-read';
+import { readRunItemId } from './item-of-run';
 import { heldRunOf } from './attention-queue';
 import type { ResourceStartRequestInspection } from './resource-start-store';
 import type { ItemMerge } from './schemas/item-merge';
+import type { ItemEnd } from './schemas/item-end';
 import type { ItemLanding } from './schemas/item-landing';
 import type { StoredItemAsk } from './schemas/item-ask';
 import type { ItemLink } from './schemas/item-link';
 import type { ItemRuling } from './schemas/item-ruling';
 import type { WorkflowEventRow } from './schemas/workflow-event';
+import { RUN_DISPATCH_METADATA_KEY } from './schemas/run-metadata';
 import type { WorkflowItem, WorkflowRun } from './schemas/workflow-run';
 
 const item: WorkflowItem = { id: 'item-row', projectKey: 'acme/web', key: 'issue-7' };
@@ -35,6 +38,7 @@ function run(id: string, fields: Partial<WorkflowRun> = {}): WorkflowRun {
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
     item_id: item.id,
     ...fields,
   };
@@ -199,12 +203,18 @@ const source: ItemReadSource = {
     listItemRulings: async id => (id === item.id ? rulings : []),
     getItemMerge: async id => (id === item.id ? merge : null),
     getItemLanding: async id => (id === item.id ? landing : null),
+    getItemPriority: async () => null,
+    getHoldingItemEnd: async () => null,
     listItemLinks: async id => (id === item.id ? links : []),
     getResourceStartRequest: async () => null,
     listSkippedItemStarts: async () => [],
+    readItemStartLimits: async () => ({ limits: [], countedUnder: {} }),
     listQueuedItemStarts: async () => [],
     getInstallHold: async () => null,
+    getRunLimit: async () => null,
     listHeldItemStarts: async () => [],
+    listAllHeldItemStarts: async () => [],
+    listItemStarts: async () => [],
     getStartReceipt: async id =>
       id === SECOND_RECEIPT
         ? {
@@ -286,6 +296,38 @@ describe('reading an item', () => {
     expect(read?.degraded).toEqual([unreadable]);
   });
 
+  test('a run started under a start limit names it, and the item lists where that limit stands', async () => {
+    const standing = {
+      name: 'check',
+      starts: 3,
+      resetOn: 'plan',
+      since: null,
+      granted: 0,
+      used: 3,
+      left: 0,
+    };
+    const read = await readItem(
+      {
+        ...source,
+        store: {
+          ...source.store,
+          readItemStartLimits: async () => ({
+            limits: [standing],
+            countedUnder: { second: 'check' },
+          }),
+        },
+      },
+      item.projectKey,
+      item.key
+    );
+    // A host that reads no trigger files cannot say which bindings count under it.
+    expect(read?.startLimits).toEqual([{ ...standing, bindings: null }]);
+    expect(read?.runs.map(run => [run.id, run.startLimit])).toEqual([
+      ['first', null],
+      ['second', 'check'],
+    ]);
+  });
+
   test('lists its own runs, and the questions and answers of their whole tree, oldest first', async () => {
     const read = await readItem(source, item.projectKey, item.key);
     expect(read?.item).toEqual(item);
@@ -293,32 +335,40 @@ describe('reading an item', () => {
       {
         id: 'first',
         workflow: 'deliver',
+        pack: null,
+        observes: false,
         status: 'completed',
         outcome: 'built',
         startedAt: '2026-11-01T09:00:00.000Z',
         completedAt: '2026-11-01T09:30:00.000Z',
         cause: null,
         awaitingExecution: null,
+        startLimit: null,
         spend: { usd: 0.42, inputTokens: 1200, outputTokens: 300 },
         heldBehind: null,
         operatorPause: null,
         hasResult: false,
         resultCommit: null,
+        changeSize: null,
       },
       {
         id: 'second',
         workflow: 'deliver',
+        pack: null,
+        observes: false,
         status: 'running',
         outcome: null,
         startedAt: '2026-11-01T11:00:00.000Z',
         completedAt: null,
         cause: { kind: 'run_ended', runId: 'first', sourceInstanceId: 'review-after-deliver' },
         awaitingExecution: null,
+        startLimit: null,
         spend: { usd: null, inputTokens: null, outputTokens: null },
         heldBehind: null,
         operatorPause: null,
         hasResult: false,
         resultCommit: null,
+        changeSize: null,
       },
     ]);
     // The children's questions are the item's, under their own run ids, oldest first; the
@@ -377,6 +427,121 @@ describe('reading an item', () => {
     expect(read?.degraded).toEqual([]);
   });
 
+  test('reads the run limit the store reports, and marks the queued starts only it holds', async () => {
+    const queued = (requestId: string) => ({
+      requestId,
+      workflow: 'review',
+      role: 'step' as const,
+      resource: 'build',
+      hostId: 'host',
+      queuedAt: '2026-11-01T09:35:00.000Z',
+      ahead: 0,
+      blockedBy: null,
+    });
+    const limited: ItemReadSource = {
+      ...source,
+      store: {
+        ...source.store,
+        listQueuedItemStarts: async () => [queued('held'), queued('free')],
+        getRunLimit: async () => ({ limit: 2, live: 2, waiting: ['held'] }),
+      },
+    };
+    const read = await readItem(limited, item.projectKey, item.key);
+    expect(read?.runLimit).toEqual({ limit: 2, live: 2 });
+    expect(read?.queued.map(start => [start.requestId, start.waitsForRunLimit])).toEqual([
+      ['held', true],
+      ['free', false],
+    ]);
+  });
+
+  test('an ended item whose last run failed stands at rest and reads its end', async () => {
+    const end: ItemEnd = {
+      kind: 'ended',
+      id: 'end-1',
+      reason: 'Folded into another item.',
+      at: '2026-11-01T12:00:00.000Z',
+      via: 'cli',
+      by: { declared: 'alice' },
+      fromRun: null,
+    };
+    const failed = run('failed', {
+      status: 'failed',
+      started_at: new Date('2026-11-01T11:00:00.000Z'),
+    });
+    const unmerged = (holding: ItemEnd | null): ItemReadSource => ({
+      ...source,
+      store: {
+        ...source.store,
+        getItemRuns: async () => ({ item, runs: [failed], descendantIds: [] }),
+        getItemMerge: async () => null,
+        getHoldingItemEnd: async () => holding,
+      },
+    });
+    expect((await readItem(unmerged(null), item.projectKey, item.key))?.standing.state).toBe(
+      'failed'
+    );
+    const read = await readItem(unmerged(end), item.projectKey, item.key);
+    expect(read?.standing).toEqual({ runId: 'failed', state: 'resting', pack: null });
+    expect(read?.ended).toEqual(end);
+  });
+
+  test('an item whose outcome finished it stands done and reads the engine end', async () => {
+    const closed = run('closed', {
+      status: 'completed',
+      started_at: new Date('2026-11-01T11:00:00.000Z'),
+    });
+    const end: ItemEnd = {
+      kind: 'ended',
+      id: 'end-1',
+      reason: "Workflow 'close' ended the item with outcome 'dropped'",
+      at: '2026-11-01T12:00:00.000Z',
+      via: 'engine',
+      by: null,
+      fromRun: { runId: 'closed', nodePath: 'close' },
+    };
+    const engineEnded: ItemReadSource = {
+      ...source,
+      store: {
+        ...source.store,
+        getItemRuns: async () => ({ item, runs: [closed], descendantIds: [] }),
+        getItemMerge: async () => null,
+        getHoldingItemEnd: async () => end,
+      },
+    };
+    const read = await readItem(engineEnded, item.projectKey, item.key);
+    expect(read?.standing).toEqual({ runId: 'closed', state: 'done', pack: null });
+    expect(read?.ended).toEqual(end);
+  });
+
+  test('an end the store holds reads as ended until a held trigger start waits on the item', async () => {
+    const end: ItemEnd = {
+      kind: 'ended',
+      id: 'end-1',
+      reason: 'Done by hand elsewhere.',
+      at: '2026-11-01T10:00:00.000Z',
+      via: 'cli',
+      by: { declared: 'alice' },
+      fromRun: null,
+    };
+    const ended: ItemReadSource = {
+      ...source,
+      store: { ...source.store, getHoldingItemEnd: async id => (id === item.id ? end : null) },
+    };
+    expect((await readItem(ended, item.projectKey, item.key))?.ended).toEqual(end);
+    // A start waiting on the item opens the end when it will run a step, not an observer.
+    const waiting = (role: 'step' | 'observer'): ItemReadSource => ({
+      ...ended,
+      store: {
+        ...ended.store,
+        listItemStarts: async () => [
+          { phase: 'queued', requestId: 'request-1', cause: null, role },
+        ],
+      },
+    });
+    expect((await readItem(waiting('observer'), item.projectKey, item.key))?.ended).toEqual(end);
+    expect((await readItem(waiting('step'), item.projectKey, item.key))?.ended).toBeNull();
+  });
+
   test('a landing that cannot be resolved is reported, and the rest of the item still reads', async () => {
     const unreadable: ItemReadSource = {
       ...source,
@@ -397,6 +562,50 @@ describe('reading an item', () => {
     ]);
   });
 
+  test('a held start naming its key that no project could place is reported, not left out', async () => {
+    const heldFields = {
+      bindingId: 'binding',
+      hostId: null,
+      workflow: 'deliver',
+      receivedAt: '2026-11-01T09:00:00.000Z',
+    };
+    const unplaced: ItemReadSource = {
+      ...source,
+      store: {
+        ...source.store,
+        listAllHeldItemStarts: async () => [
+          {
+            ...heldFields,
+            receiptId: 'ambiguous',
+            itemKey: item.key,
+            projectKey: null,
+            unplaced: 'the checkout matches two projects',
+          },
+          // Another key's unplaced start is not this item's to report.
+          {
+            ...heldFields,
+            receiptId: 'elsewhere',
+            itemKey: 'issue-99',
+            projectKey: null,
+            unplaced: 'the checkout matches two projects',
+          },
+        ],
+      },
+    };
+    const read = await readItem(unplaced, item.projectKey, item.key);
+    expect(read?.held).toEqual([]);
+    expect(read?.degraded).toContainEqual({
+      type: 'degraded',
+      reason: 'held_start_unplaced',
+      receiptId: 'ambiguous',
+      workflow: 'deliver',
+      message: 'the checkout matches two projects',
+    });
+    expect(read?.degraded.map(report => 'receiptId' in report && report.receiptId)).not.toContain(
+      'elsewhere'
+    );
+  });
+
   test('an unknown key reads as null, an item with no runs as empty but for its rulings', async () => {
     expect(await readItem(source, item.projectKey, 'issue-8')).toBeNull();
     const empty: ItemReadSource = {
@@ -409,19 +618,94 @@ describe('reading an item', () => {
     };
     expect(await readItem(empty, item.projectKey, item.key)).toEqual({
       item,
+      standing: { runId: null, state: 'done', pack: null },
       runs: [],
       queued: [],
       skipped: [],
       hold: null,
+      runLimit: null,
+      startLimits: [],
       held: [],
       waits: [],
       questions: [],
       answers: rulings,
       merged: merge,
       landing: { branch: 'feat/order-1', from: { kind: 'own' } },
+      priority: null,
       links: [],
+      ended: null,
+      workOrder: null,
+      dependsOn: [],
       degraded: [],
     });
+  });
+
+  test('a run reads the pack and in-pack name its dispatch recorded, not its public name', async () => {
+    const dispatched = (pack: string, source: string) => ({
+      [RUN_DISPATCH_METADATA_KEY]: {
+        base_branch: 'dev',
+        pack,
+        pack_workflow: 'stage-check',
+        source,
+      },
+    });
+    const project = run('project', {
+      workflow_name: 'stage-check',
+      metadata: dispatched('archon-software-factory', 'project'),
+    });
+    // An entrypoint may publish the workflow under another name than its `name:`.
+    const installed = run('installed', {
+      workflow_name: 'acme/archon-software-factory:check',
+      metadata: dispatched('acme.archon-software-factory', 'installed'),
+    });
+    // Recorded by an older build: a pack but no in-pack name, which is not guessed.
+    const older = run('older', {
+      workflow_name: 'stage-check',
+      metadata: {
+        [RUN_DISPATCH_METADATA_KEY]: { base_branch: 'dev', pack: 'archon-software-factory' },
+      },
+    });
+    const packed: ItemReadSource = {
+      ...source,
+      store: {
+        ...source.store,
+        getItemRuns: async () => ({ item, runs: [project, installed, older], descendantIds: [] }),
+      },
+    };
+    const read = await readItem(packed, item.projectKey, item.key);
+    expect(read?.runs.map(({ workflow, pack }) => ({ workflow, pack }))).toEqual([
+      {
+        workflow: 'stage-check',
+        pack: { key: 'archon-software-factory', workflow: 'stage-check' },
+      },
+      {
+        workflow: 'acme/archon-software-factory:check',
+        pack: { key: 'acme.archon-software-factory', workflow: 'stage-check' },
+      },
+      { workflow: 'stage-check', pack: null },
+    ]);
+  });
+
+  test('a run reads whether it observes its item from its recorded metadata', async () => {
+    const observer = run('observer', {
+      status: 'completed',
+      metadata: { observes_item: true },
+    });
+    const read = await readItem(
+      {
+        ...source,
+        store: {
+          ...source.store,
+          getItemRuns: async () => ({ item, runs: [first, observer], descendantIds: [] }),
+        },
+      },
+      item.projectKey,
+      item.key
+    );
+    expect(read?.runs.map(row => [row.id, row.observes])).toEqual([
+      ['first', false],
+      ['observer', true],
+    ]);
   });
 
   test('a start admitted while the item is read is listed once, as a run', async () => {
@@ -450,10 +734,12 @@ describe('reading an item', () => {
                   {
                     requestId: 'admitted',
                     workflow: 'deliver',
+                    role: 'step',
                     resource: 'build',
                     hostId: 'host',
                     queuedAt: '2026-11-01T11:05:00.000Z',
                     ahead: 0,
+                    blockedBy: null,
                   },
                 ]
           ),
@@ -559,6 +845,62 @@ describe('reading an item', () => {
     expect((await readItemOfRun(deeper, 'grandchild'))?.item).toEqual(item);
     expect(await readItemOfRun(source, 'unrelated')).toBeNull();
     expect(await readItemOfRun(source, 'missing')).toBeNull();
+    expect(
+      await readItemOfRun(
+        { ...source, store: { ...source.store, getItem: async () => null } },
+        'child'
+      )
+    ).toBeNull();
+    expect(
+      await readItemOfRun(
+        {
+          ...source,
+          store: {
+            ...source.store,
+            getWorkflowRun: async id => (id === 'child' ? child : null),
+          },
+        },
+        'child'
+      )
+    ).toBeNull();
+  });
+
+  test("a run reads its root's item, not the item a descendant recorded", async () => {
+    const rootWithItem = run('root-with-item', { item_id: 'root-item' });
+    const parentWithItem = run('parent-with-item', {
+      parent_run_id: rootWithItem.id,
+      item_id: 'parent-item',
+    });
+    const childWithItem = run('child-with-item', {
+      parent_run_id: parentWithItem.id,
+      item_id: 'own-item',
+    });
+    const itemless = run('itemless', { parent_run_id: parentWithItem.id, item_id: null });
+    const ancestry = new Map(
+      [rootWithItem, parentWithItem, childWithItem, itemless].map(row => [row.id, row])
+    );
+    const store = { getWorkflowRun: async (id: string) => ancestry.get(id) ?? null };
+    expect(await readRunItemId(store, childWithItem)).toBe('root-item');
+    expect(await readRunItemId(store, itemless)).toBe('root-item');
+  });
+
+  test('an explicit item read rejects an unreadable ancestor', async () => {
+    const unreadable = new Error('Unreadable ancestor');
+    await expect(
+      readItemOfRun(
+        {
+          ...source,
+          store: {
+            ...source.store,
+            getWorkflowRun: async id => {
+              if (id === 'child') return child;
+              throw unreadable;
+            },
+          },
+        },
+        'child'
+      )
+    ).rejects.toBe(unreadable);
   });
 
   test('a run the store could not read is reported, and the rest of the item still reads', async () => {
@@ -622,14 +964,16 @@ describe('reading an item', () => {
     const queued = (requestId: string, workflow: string) => ({
       requestId,
       workflow,
+      role: 'step' as const,
       resource: 'build',
       hostId: 'host',
       queuedAt: '2026-11-01T12:02:00.000Z',
       ahead: 0,
+      blockedBy: null,
     });
     const held: ItemReadSource = {
       ...source,
-      ownerLost: { holders: async () => [second], observe: async () => 'unreachable' },
+      ownerLost: { runs: async () => [second], observe: async () => 'unreachable' },
       store: {
         ...source.store,
         getItemRuns: async () => ({
@@ -673,5 +1017,306 @@ describe('reading an item', () => {
     ]);
     // The lost owner is reported on the starts held behind it, not as an open question.
     expect(read?.questions).toEqual([]);
+  });
+});
+
+describe('reading a work order', () => {
+  const order: WorkflowItem = { id: 'order-row', projectKey: 'acme/web', key: 'order-9' };
+  const a: WorkflowItem = { id: 'a-row', projectKey: 'acme/web', key: 'issue-a' };
+  const b: WorkflowItem = { id: 'b-row', projectKey: 'acme/web', key: 'issue-b' };
+  const c: WorkflowItem = { id: 'c-row', projectKey: 'acme/web', key: 'issue-c' };
+  const partOf = (from: WorkflowItem, to: WorkflowItem): ItemLink => ({
+    id: `${from.key}-in-${to.key}`,
+    kind: 'part_of',
+    from,
+    to,
+    ...linkAct,
+    ended: null,
+  });
+  const end: ItemEnd = {
+    kind: 'ended',
+    id: 'end-a',
+    reason: 'Not needed.',
+    at: '2026-11-01T10:00:00.000Z',
+    via: 'cli',
+    by: { declared: 'alice' },
+    fromRun: null,
+  };
+
+  /** The order's read, with no run on it, where `merged` and `ended` name which items carry those facts. */
+  async function readOrder(facts: {
+    links: ItemLink[];
+    merged?: string[];
+    ended?: string[];
+    store?: Partial<ItemReadSource['store']>;
+  }) {
+    const linksOf = (id: string) =>
+      facts.links.filter(link => link.from.id === id || link.to.id === id);
+    const read = await readItem(
+      {
+        ...source,
+        store: {
+          ...source.store,
+          getItemRuns: async () => ({ item: order, runs: [], descendantIds: [] }),
+          listItemRulings: async () => [],
+          getItemMerge: async id => (facts.merged?.includes(id) ? merge : null),
+          getItemLanding: async () => null,
+          getHoldingItemEnd: async id => (facts.ended?.includes(id) ? end : null),
+          listItemLinks: async id => linksOf(id),
+          ...facts.store,
+        },
+      },
+      order.projectKey,
+      order.key
+    );
+    return { workOrder: read?.workOrder, degraded: read?.degraded, standing: read?.standing };
+  }
+
+  test('one open member and one merged member: open, naming the open member', async () => {
+    const links = [partOf(a, order), partOf(b, order)];
+    expect((await readOrder({ links, merged: [b.id] })).workOrder).toEqual({
+      state: 'open',
+      members: [
+        { item: a, state: 'open' },
+        { item: b, state: 'merged' },
+      ],
+    });
+  });
+
+  test('once the open member merges or is ended, the order is done with no run on it', async () => {
+    const links = [partOf(a, order), partOf(b, order)];
+    expect((await readOrder({ links, merged: [a.id, b.id] })).workOrder?.state).toBe('done');
+    // Where the order stands agrees with its work order: an ended part is done for both.
+    expect((await readOrder({ links, merged: [b.id] })).standing?.state).toBe('resting');
+    expect((await readOrder({ links, merged: [b.id], ended: [a.id] })).standing?.state).toBe(
+      'done'
+    );
+    expect((await readOrder({ links, merged: [b.id], ended: [a.id] })).workOrder).toEqual({
+      state: 'done',
+      members: [
+        { item: a, state: 'ended' },
+        { item: b, state: 'merged' },
+      ],
+    });
+  });
+
+  test('an ended member whose end no longer holds makes the order open again', async () => {
+    // A step queued on the member reopens it; the store's newer-run rule is `getHoldingItemEnd`'s.
+    const queued = { phase: 'queued', requestId: 'request-a', cause: null, role: 'step' } as const;
+    const read = await readOrder({
+      links: [partOf(a, order)],
+      ended: [a.id],
+      store: { listItemStarts: async id => (id === a.id ? [queued] : []) },
+    });
+    expect(read.workOrder?.state).toBe('open');
+  });
+
+  test('an unreadable member merge reads unknown, never done, and is reported with its member', async () => {
+    const lost = { type: 'degraded', reason: 'merge_unreadable', itemId: a.id } as const;
+    const read = await readOrder({
+      links: [partOf(a, order), partOf(b, order)],
+      merged: [b.id],
+      store: { getItemMerge: async id => (id === a.id ? lost : id === b.id ? merge : null) },
+    });
+    expect(read.workOrder?.state).toBe('unknown');
+    expect(read.workOrder?.members[0]).toEqual({ item: a, state: 'unknown' });
+    expect(read.degraded).toEqual([
+      { type: 'degraded', reason: 'member_unreadable', member: a, report: lost },
+    ]);
+  });
+
+  test('an unreadable link of the order itself keeps it from done', async () => {
+    const read = await readOrder({
+      links: [partOf(a, order)],
+      merged: [a.id],
+      store: {
+        listItemLinks: async id =>
+          id === order.id
+            ? [partOf(a, order), { type: 'degraded', reason: 'link_unreadable', linkId: 'lost' }]
+            : [],
+      },
+    });
+    expect(read.workOrder?.state).toBe('unknown');
+  });
+
+  test('a member that is a work order follows its own members, not its own merge', async () => {
+    // b is part of a, and a is part of the order; a merge recorded on a does not close it.
+    const links = [partOf(a, order), partOf(b, a)];
+    expect((await readOrder({ links, merged: [a.id] })).workOrder).toEqual({
+      state: 'open',
+      members: [{ item: a, state: 'open' }],
+    });
+    expect((await readOrder({ links, merged: [b.id] })).workOrder).toEqual({
+      state: 'done',
+      members: [{ item: a, state: 'done' }],
+    });
+  });
+
+  test("a nested order's unreadable merge and end reach the top order's degraded list", async () => {
+    // b is open under a, and a is under the order; a's merge and end rows do not read.
+    const lostMerge = { type: 'degraded', reason: 'merge_unreadable', itemId: a.id } as const;
+    const lostEnd = { type: 'degraded', reason: 'end_unreadable', endId: 'end-a' } as const;
+    const read = await readOrder({
+      links: [partOf(a, order), partOf(b, a)],
+      store: {
+        getItemMerge: async id => (id === a.id ? lostMerge : null),
+        getHoldingItemEnd: async id => (id === a.id ? lostEnd : null),
+      },
+    });
+    expect(read.workOrder?.state).toBe('open');
+    expect(read.degraded).toEqual([
+      { type: 'degraded', reason: 'member_unreadable', member: a, report: lostMerge },
+      { type: 'degraded', reason: 'member_unreadable', member: a, report: lostEnd },
+    ]);
+  });
+
+  test('a part_of cycle reads unknown, whatever order its links were recorded in', async () => {
+    // a and b are part of each other and of the order; c, part of b, merged.
+    const cycle = [partOf(a, b), partOf(b, a), partOf(c, b)];
+    const one = await readOrder({
+      links: [partOf(a, order), partOf(b, order), ...cycle],
+      merged: [c.id],
+    });
+    const other = await readOrder({
+      links: [partOf(b, order), partOf(a, order), ...cycle],
+      merged: [c.id],
+    });
+    expect(one.workOrder?.state).toBe('unknown');
+    expect(other.workOrder?.state).toBe('unknown');
+    const states = (read: typeof one) =>
+      Object.fromEntries(read.workOrder?.members.map(m => [m.item.key, m.state]) ?? []);
+    expect(states(one)).toEqual(states(other));
+  });
+
+  test('only an active part_of makes a member', async () => {
+    const ended = { ...partOf(a, order), ended: { ...linkAct, by: { declared: 'alice' } } };
+    const dependsOn: ItemLink = { ...partOf(c, order), id: 'c-needs-order', kind: 'depends_on' };
+    expect(
+      (await readOrder({ links: [partOf(b, order), ended, dependsOn], merged: [b.id] })).workOrder
+    ).toEqual({ state: 'done', members: [{ item: b, state: 'merged' }] });
+  });
+
+  test('an unreadable member end or member link reads unknown, never done', async () => {
+    const lostEnd = { type: 'degraded', reason: 'end_unreadable', endId: 'end-a' } as const;
+    const endUnread = await readOrder({
+      links: [partOf(a, order), partOf(b, order)],
+      merged: [b.id],
+      store: { getHoldingItemEnd: async id => (id === a.id ? lostEnd : null) },
+    });
+    expect(endUnread.workOrder?.state).toBe('unknown');
+    expect(endUnread.degraded).toEqual([
+      { type: 'degraded', reason: 'member_unreadable', member: a, report: lostEnd },
+    ]);
+    const lostLink = { type: 'degraded', reason: 'link_unreadable', linkId: 'lost' } as const;
+    const links = [partOf(a, order)];
+    const linkUnread = await readOrder({
+      links,
+      merged: [a.id],
+      store: {
+        listItemLinks: async id =>
+          id === a.id ? [...links, lostLink] : id === order.id ? links : [],
+      },
+    });
+    expect(linkUnread.workOrder?.state).toBe('unknown');
+    expect(linkUnread.degraded).toEqual([
+      { type: 'degraded', reason: 'member_unreadable', member: a, report: lostLink },
+    ]);
+  });
+
+  test('an item nothing is part of is no work order', async () => {
+    expect((await readOrder({ links: [partOf(order, a)] })).workOrder).toBeNull();
+  });
+});
+
+describe('placing an item through its links', () => {
+  const project = 'acme/web';
+  const at = (key: string): WorkflowItem => ({ id: `${key}-row`, projectKey: project, key });
+  const link = (kind: ItemLink['kind'], from: WorkflowItem, to: WorkflowItem): ItemLink => ({
+    id: `${from.key}-${kind}-${to.key}`,
+    kind,
+    from,
+    to,
+    ...linkAct,
+    ended: null,
+  });
+
+  /**
+   * Where `top` stands over `links` between `items`, with `merged` and `ended` naming the
+   * items that carry those facts, and how many items were placed to say so.
+   */
+  async function place(facts: {
+    top: WorkflowItem;
+    items: WorkflowItem[];
+    links: ItemLink[];
+    merged?: string[];
+    ended?: string[];
+  }) {
+    const byKey = new Map(facts.items.map(each => [each.key, each]));
+    let placed = 0;
+    const read = await readItem(
+      {
+        ...source,
+        store: {
+          ...source.store,
+          getItemRuns: async (projectKey, key) => {
+            const found = byKey.get(key);
+            return projectKey === project && found !== undefined
+              ? { item: found, runs: [], descendantIds: [] }
+              : null;
+          },
+          listQueuedItemStarts: async () => {
+            placed++;
+            return [];
+          },
+          listItemRulings: async () => [],
+          getItemLanding: async () => null,
+          getItemMerge: async id => (facts.merged?.includes(id) ? merge : null),
+          getHoldingItemEnd: async id =>
+            facts.ended?.includes(id)
+              ? {
+                  kind: 'ended',
+                  id: `end-${id}`,
+                  reason: 'Not needed.',
+                  at: '2026-11-01T10:00:00.000Z',
+                  via: 'cli',
+                  by: { declared: 'alice' },
+                  fromRun: null,
+                }
+              : null,
+          listItemLinks: async id => facts.links.filter(l => l.from.id === id || l.to.id === id),
+        },
+      },
+      project,
+      facts.top.key
+    );
+    return { state: read?.standing.state, placed };
+  }
+
+  // Ten layers of two items each under the top, every item linked to both items of the layer
+  // below: 2^11 paths from the top to the last layer, 21 items.
+  const top = at('top');
+  const layers = Array.from({ length: 10 }, (_, i) => [at(`l${String(i)}a`), at(`l${String(i)}b`)]);
+  const lattice = (kind: ItemLink['kind']): ItemLink[] =>
+    [[top], ...layers].flatMap((upper, i) =>
+      (layers[i] ?? []).flatMap(lower =>
+        upper.map(each =>
+          kind === 'depends_on' ? link(kind, each, lower) : link(kind, lower, each)
+        )
+      )
+    );
+  const items = [top, ...layers.flat()];
+
+  test('converging depends_on links place each item once, not once per path', async () => {
+    const read = await place({ top, items, links: lattice('depends_on') });
+    expect(read.state).toBe('waiting');
+    // The top, and the two it depends on: what those depend on cannot make them done.
+    expect(read.placed).toBeLessThanOrEqual(3 * items.length);
+  });
+
+  test('converging part_of links place each item once, and the top is done by its parts', async () => {
+    const lastLayer = (layers.at(-1) ?? []).map(each => each.id);
+    const read = await place({ top, items, links: lattice('part_of'), merged: lastLayer });
+    expect(read.state).toBe('done');
+    expect(read.placed).toBeLessThanOrEqual(3 * items.length);
   });
 });

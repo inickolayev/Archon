@@ -6,6 +6,7 @@ import { tmpdir } from 'os';
 import * as prompts from '@clack/prompts';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { listPiModels, PiProvider } from '@archon/providers/community/pi';
+import { registerBuiltinProviders } from '@archon/providers/in-process';
 import {
   collectPiConfig,
   detectClaudeExecutablePath,
@@ -194,6 +195,31 @@ describe('writeHomePiModelConfig', () => {
     expect(readFileSync(configPath(), 'utf-8')).toBe(broken);
   });
 
+  it('refuses to save over a provider cap that admission would refuse, leaving the file as it was', async () => {
+    const badCap = 'concurrency:\n  providers:\n    claude: 0\n';
+    writeFileSync(configPath(), badCap);
+    await expect(writeHomePiModelConfig('xai/grok-4.7')).rejects.toThrow(
+      /concurrency\.providers\.claude/
+    );
+    expect(readFileSync(configPath(), 'utf-8')).toBe(badCap);
+  });
+
+  it('refuses a zero cap inherited through a YAML merge key, leaving the file as it was', async () => {
+    const inherited = 'base: &b\n  providers:\n    claude: 0\nconcurrency:\n  <<: *b\n';
+    writeFileSync(configPath(), inherited);
+    await expect(writeHomePiModelConfig('xai/grok-4.7')).rejects.toThrow(
+      /concurrency\.providers\.claude/
+    );
+    expect(readFileSync(configPath(), 'utf-8')).toBe(inherited);
+  });
+
+  it('saves over a valid cap inherited through a YAML merge key', async () => {
+    registerBuiltinProviders(); // the cap check needs `claude` registered, as the CLI does
+    writeFileSync(configPath(), 'caps: &c\n  claude: 4\nconcurrency:\n  providers:\n    <<: *c\n');
+    await writeHomePiModelConfig('xai/grok-4.7');
+    expect(piModel()).toBe('xai/grok-4.7');
+  });
+
   it('keeps a model name with double quotes intact', async () => {
     await writeHomePiModelConfig('vendor/"weird-model"');
     expect(piModel()).toBe('vendor/"weird-model"');
@@ -279,6 +305,7 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'openai/gpt-4o',
       apiKeyEnvVar: 'OPENAI_API_KEY',
+      apiKeyEnvVars: ['OPENAI_API_KEY'],
       piLogin: true,
     });
     const modelQuestion = select.mock.calls[1]?.[0] as {
@@ -299,6 +326,7 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'xai/grok-4.7',
       apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
       piLogin: true,
     });
   });
@@ -342,6 +370,7 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'openai/gpt-4o',
       apiKeyEnvVar: 'OPENAI_API_KEY',
+      apiKeyEnvVars: ['OPENAI_API_KEY'],
       piLogin: true,
     });
     expect(select.mock.calls[1]?.[0]).toMatchObject({
@@ -361,6 +390,8 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'amazon-bedrock/anthropic.claude-sonnet-4',
       piLogin: false,
+      // No key variable, so there is no name for the credential check to look for.
+      apiKeyEnvVars: [],
     });
     expect(password).not.toHaveBeenCalled();
     expect(info).toHaveBeenCalledWith(
@@ -393,6 +424,7 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'xai/grok-4.7',
       apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
       piLogin: true,
     });
     expect(password).not.toHaveBeenCalled();
@@ -430,6 +462,7 @@ describe('collectPiConfig', () => {
       expect(config).toEqual({
         model: 'openrouter/qwen/qwen3-coder',
         apiKeyEnvVar: 'OPENROUTER_API_KEY',
+        apiKeyEnvVars: ['OPENROUTER_API_KEY'],
         piLogin: true,
       });
       expect(password).not.toHaveBeenCalled();
@@ -457,6 +490,7 @@ describe('collectPiConfig', () => {
       model: 'xai/grok-4.7',
       apiKey: 'xai-key',
       apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
       piLogin: false,
     });
   });
@@ -471,6 +505,7 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'anthropic/claude-haiku-4-5',
       apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+      apiKeyEnvVars: ['ANTHROPIC_API_KEY'],
       piLogin: true,
     });
     const authQuestion = select.mock.calls[1]?.[0] as {
@@ -488,6 +523,7 @@ describe('collectPiConfig', () => {
     expect(await collectPiConfig()).toEqual({
       model: 'xai/grok-4.7',
       apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
       piLogin: false,
     });
   });

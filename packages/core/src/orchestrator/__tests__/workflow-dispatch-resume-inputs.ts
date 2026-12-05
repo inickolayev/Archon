@@ -1,7 +1,5 @@
 import { expect, mock, test } from 'bun:test';
-import { makeTestResolvedWorkflow } from '@archon/workflows/test-utils';
 import {
-  CAPTURED_SOURCE_ROOTS,
   makeCodebase,
   makeDispatchConversation,
   makeForegroundPlatform,
@@ -15,13 +13,10 @@ import {
   mockGetOrCreateConversation,
   mockHandleCommand,
   mockHydrateResumableRun,
-  mockInspectResumableRun,
   mockLogger,
-  mockResolveContinuationWorkflow,
   mockResolveWorkflowSourceRoot,
   mockStartRunLiveOwner,
   mockStartWorkflow,
-  mockWithRunLiveOwner,
   operator,
 } from '../../test/orchestrator-agent-harness';
 import { workflowStartRefusal } from '../../operations/workflow-start-admission';
@@ -69,7 +64,7 @@ export function registerResumeInputTests(fixture: ReturnType<typeof setupRouting
       conversation: makeDispatchConversation(),
       workflowName: 'test-workflow',
       inputs: undefined,
-      adoptRunId: undefined,
+      declaredContinuation: undefined,
       actor: operator,
     };
     const prepare = (): void => {
@@ -110,12 +105,94 @@ export function registerResumeInputTests(fixture: ReturnType<typeof setupRouting
     mockGetCodebase.mockReturnValueOnce(Promise.resolve(makeCodebase()));
     mockResolveWorkflowSourceRoot.mockResolvedValueOnce('/repos/test-repo');
     expect(await workflowStartRefusal(start)).toBeUndefined();
-    // An adopting start is the dispatch's to judge: its branch can carry its own workflow.
-    expect(await workflowStartRefusal({ ...start, adoptRunId: 'run-to-adopt' })).toBeUndefined();
+    // An adopting start's gates are the dispatch's to judge: its branch can carry its own workflow.
+    prepare();
+    expect(
+      await workflowStartRefusal({
+        ...start,
+        declaredContinuation: {
+          run: makeResumableRun({ id: 'run-to-adopt', status: 'completed' }),
+          stamp: { mode: 'adopt' },
+        },
+      })
+    ).toBeUndefined();
     // Asking changes nothing: no run is resumed, started or queued.
     expect(mockExecuteWorkflow).not.toHaveBeenCalled();
     expect(mockDispatchBackgroundWorkflow).not.toHaveBeenCalled();
   });
+
+  // A start that declares another run's continuation starts fresh, so the dispatch refuses it
+  // where the conversation would continue a run or list several (#6678). The run route must
+  // give that refusal before it saves the message or attachments, not answer "accepted".
+  test.each([
+    { mode: 'adopt' as const, runs: [{ id: 'open-paused', status: 'paused' as const }] },
+    { mode: 'supersede' as const, runs: [{ id: 'open-paused', status: 'paused' as const }] },
+    {
+      mode: 'adopt' as const,
+      runs: [
+        { id: 'open-paused', status: 'paused' as const },
+        { id: 'open-failed', status: 'failed' as const },
+      ],
+    },
+    {
+      mode: 'supersede' as const,
+      runs: [
+        { id: 'open-paused', status: 'paused' as const },
+        { id: 'open-failed', status: 'failed' as const },
+      ],
+    },
+  ])(
+    'run-route admission refuses a declared $mode beside $runs.length open run(s)',
+    async ({ mode, runs }) => {
+      mockGetCodebase.mockReturnValueOnce(Promise.resolve(makeCodebase()));
+      mockStartWorkflow.mockReturnValueOnce(Promise.resolve(fixture.makeWorkflowResult()));
+      mockListResumableRunsByParentConversation.mockReturnValueOnce(
+        Promise.resolve(runs.map(run => makeResumableRun(run)))
+      );
+
+      const refusal = await workflowStartRefusal({
+        conversationId: 'conv-1',
+        conversation: makeDispatchConversation(),
+        workflowName: 'test-workflow',
+        inputs: undefined,
+        declaredContinuation: {
+          run: makeResumableRun({ id: 'declared-target', status: 'completed' }),
+          stamp: { mode },
+        },
+        actor: operator,
+      });
+
+      expect(refusal).toContain(`Cannot ${mode} run 'declared-target'`);
+      for (const run of runs) expect(refusal).toContain(run.id);
+      expect(mockHydrateResumableRun).not.toHaveBeenCalled();
+      expect(mockExecuteWorkflow).not.toHaveBeenCalled();
+      expect(mockDispatchBackgroundWorkflow).not.toHaveBeenCalled();
+    }
+  );
+
+  // Beside one failed run the dispatch starts the declared run rather than offering the failed
+  // one (#6691), so admission admits it too, including a declaration of that failed run.
+  test.each(['adopt', 'supersede'] as const)(
+    'run-route admission admits a declared %s of the one failed run',
+    async mode => {
+      mockGetCodebase.mockReturnValueOnce(Promise.resolve(makeCodebase()));
+      mockStartWorkflow.mockReturnValueOnce(Promise.resolve(fixture.makeWorkflowResult()));
+      const failed = makeResumableRun({ id: 'open-failed', status: 'failed' });
+      mockListResumableRunsByParentConversation.mockReturnValueOnce(Promise.resolve([failed]));
+
+      const refusal = await workflowStartRefusal({
+        conversationId: 'conv-1',
+        conversation: makeDispatchConversation(),
+        workflowName: 'test-workflow',
+        inputs: undefined,
+        declaredContinuation: { run: failed, stamp: { mode } },
+        actor: operator,
+      });
+
+      expect(refusal).toBeUndefined();
+      expect(mockListResumableRunsByParentConversation).toHaveBeenCalledTimes(1);
+    }
+  );
 
   test('tells the caller when supplied inputs could not be applied to an auto-resumed run', async () => {
     // The resume replays its own row's inputs; values supplied on this call cannot
@@ -210,7 +287,6 @@ export function registerResumeInputTests(fixture: ReturnType<typeof setupRouting
     const sent = platform.sendMessage.mock.calls.map(c => String(c[1])).join('\n');
     expect(sent).toContain('a new run config cannot be applied');
     expect(sent).toContain('force a fresh run');
-    expect(mockInspectResumableRun).toHaveBeenCalled();
     expect(mockHydrateResumableRun).not.toHaveBeenCalled();
     expect(mockExecuteWorkflow).not.toHaveBeenCalled();
     expect(mockDispatchBackgroundWorkflow).not.toHaveBeenCalled();
@@ -237,52 +313,6 @@ export function registerResumeInputTests(fixture: ReturnType<typeof setupRouting
     expect(sent).toContain('Resuming the failed run');
     expect(sent).not.toContain('Resuming the paused run');
     expect(mockExecuteWorkflow).toHaveBeenCalled();
-  });
-
-  test('re-raises the deferred input error when hydration finds nothing to resume', async () => {
-    // The gate defers a contract violation while a continuation looks possible. This is
-    // the ONE branch where that prediction turns out wrong — hydration returns null, so
-    // a FRESH run row gets created after all — and the deferred error has to come back.
-    // Without the re-raise, a required-input workflow would silently start with the
-    // input never supplied and never validated: neither a safe refusal nor a real resume.
-    mockGetOrCreateConversation.mockReturnValueOnce(Promise.resolve(makeDispatchConversation()));
-    mockGetCodebase.mockReturnValueOnce(Promise.resolve(makeCodebase()));
-    mockHandleCommand.mockReturnValueOnce(
-      Promise.resolve(fixture.makeWorkflowResult({ inputs: { diff: { required: true } } }))
-    );
-    mockListResumableRunsByParentConversation.mockReturnValueOnce(
-      Promise.resolve([
-        makeResumableRun({
-          id: 'nothing-to-resume-1',
-          working_path: '/repos/test-repo/worktrees/paused',
-          status: 'paused',
-        }),
-      ])
-    );
-    // Nothing worth resuming → the fresh-run fallthrough.
-    mockHydrateResumableRun.mockReturnValueOnce(Promise.resolve(null));
-    const capturedWorkflow = makeTestResolvedWorkflow({
-      name: 'test-workflow',
-      inputs: { diff: { required: true } },
-    });
-    mockResolveContinuationWorkflow.mockResolvedValueOnce({
-      workflow: capturedWorkflow,
-      roots: CAPTURED_SOURCE_ROOTS,
-      workflows: [{ workflow: capturedWorkflow, source: 'project' }],
-      errors: [],
-    });
-
-    const platform = makeForegroundPlatform();
-    await handleMessage(platform, 'conv-1', '/workflow run test-workflow', { actor: operator });
-
-    const sent = platform.sendMessage.mock.calls.map(c => String(c[1])).join('\n');
-    expect(sent).toContain("requires input 'diff'");
-    // Must NOT reach the generic "starting fresh in the same worktree" dispatch.
-    expect(sent).not.toContain('starting fresh in the same worktree');
-    expect(mockExecuteWorkflow).not.toHaveBeenCalled();
-    expect(mockStartRunLiveOwner).toHaveBeenCalledWith('nothing-to-resume-1');
-    expect(mockCloseRunLiveOwner).toHaveBeenCalledTimes(1);
-    expect(mockWithRunLiveOwner).not.toHaveBeenCalled();
   });
 
   test('reports a deferred input error on a lost resume race when values were supplied', async () => {

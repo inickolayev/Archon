@@ -5,7 +5,7 @@ import type { GitHubAdapter } from '@archon/adapters';
 import { getSourceWebDistDir } from '@archon/paths';
 import { serveWebUi } from './static-cache';
 import type { WebAdapter } from './adapters/web';
-import { registerApiRoutes } from './routes/api';
+import { type ApiRoutes, registerApiRoutes } from './routes/api';
 import type { TelegramAdapterSource } from './routes/api-message-dispatch';
 import type { AppCommit } from './routes/schemas/system.schemas';
 import type { AttentionRouter } from './services/attention-router';
@@ -17,7 +17,7 @@ import {
   registerGithubWebhookRoute,
   registerWebhookSourceRoutes,
 } from './routes/webhooks';
-import type { WebhookSourcePluginHost } from './services/webhook-source-plugins';
+import type { WebhookSourcePluginHost } from '@archon/core/workflows/source-plugins';
 import { parseGitCredentialPath } from './github-auth-bootstrap';
 import { getAuth, getSignupMode, isArchonOwnedAuthPath } from './auth';
 import type { PlatformAdapters } from './platform-adapters';
@@ -34,7 +34,7 @@ export interface ServerRouteDeps {
   };
   adapters: PlatformAdapters;
   webhookSources: WebhookSourcePluginHost | undefined;
-  requestResourceStartDrain: (() => void) | undefined;
+  requestResourceStartDrain: () => void;
   webDistPath: string | undefined;
   commit: AppCommit | undefined;
   /** Read at delivery time: Telegram starts after the routes are registered. */
@@ -42,7 +42,7 @@ export interface ServerRouteDeps {
 }
 
 /** Registers every HTTP route in precedence order; the SPA fallback comes last. */
-export function registerServerRoutes(app: OpenAPIHono, deps: ServerRouteDeps): void {
+export function registerServerRoutes(app: OpenAPIHono, deps: ServerRouteDeps): ApiRoutes {
   const { adapters } = deps;
 
   // Global error handler for unhandled exceptions
@@ -54,7 +54,7 @@ export function registerServerRoutes(app: OpenAPIHono, deps: ServerRouteDeps): v
   mountWebAuth(app);
 
   // Register Web UI API routes
-  registerApiRoutes(
+  const api = registerApiRoutes(
     app,
     deps.webAdapter,
     deps.lockManager,
@@ -62,6 +62,7 @@ export function registerServerRoutes(app: OpenAPIHono, deps: ServerRouteDeps): v
     deps.attention,
     { githubAppAuth: adapters.githubAppAuthProvider ?? undefined },
     deps.commit,
+    deps.webhookSources?.observing,
     deps.getTelegramAdapter
   );
 
@@ -105,6 +106,7 @@ export function registerServerRoutes(app: OpenAPIHono, deps: ServerRouteDeps): v
 
     serveWebUi(app, webDistPath);
   }
+  return api;
 }
 
 /**

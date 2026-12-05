@@ -81,7 +81,9 @@ mock.module('@archon/core/db/workflows', () => ({
   pauseWorkflowRunForOperator: mock(async () => ({ paused: false })),
   requestOperatorPause: mock(async () => undefined),
 }));
-mock.module('@archon/core/db/workflow-events', () => ({}));
+// Spread the real module: no route this file calls reads run events.
+const realWorkflowEvents = await import('@archon/core/db/workflow-events');
+mock.module('@archon/core/db/workflow-events', () => ({ ...realWorkflowEvents }));
 mock.module('@archon/core/db/messages', () => ({}));
 
 import { registerApiRoutes } from './api';

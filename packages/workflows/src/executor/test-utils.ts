@@ -164,7 +164,7 @@ export function makeStore(overrides: Partial<IWorkflowStore> = {}): IWorkflowSto
   return workflowStoreDouble<IWorkflowStore>(
     {
       listSkippedItemStarts: mock(async () => []),
-      listWaitedItemHolders: mock(async () => []),
+      listUnfinishedRuns: mock(async () => []),
       releasePausedRunSlot: mock(async () => ({ released: false })),
       findWorkflowRunsByIdPrefix: mock(async () => []),
       getActiveWorkflowRunByPath: mock(async () => null),
@@ -319,6 +319,7 @@ export function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     parent_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
     item_id: null,
     adopted_from_run_id: null,
     ...overrides,

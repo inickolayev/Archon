@@ -129,7 +129,7 @@ describe('POST /api/conversations/:id/message multipart files', () => {
         body: form,
       });
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ accepted: true, status: 'started' });
+      expect(await response.json()).toMatchObject({ accepted: true, status: 'started' });
       expect(mockAddMessage).toHaveBeenCalledTimes(1);
       expect(mockHandleMessage).toHaveBeenCalledTimes(1);
       expect(received).toEqual(expected);
@@ -464,7 +464,7 @@ describe('POST /api/workflows/:name/run', () => {
         body: form,
       });
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ accepted: true, status: 'started' });
+      expect(await response.json()).toMatchObject({ accepted: true, status: 'started' });
       expect(mockHandleMessage).toHaveBeenCalledTimes(1);
       expect(received).toEqual([
         { name: 'first.txt', content: 'first contents' },
@@ -587,9 +587,12 @@ describe('POST /api/workflows/:name/run', () => {
             );
           };
           const first = await send(firstIngress, 'first');
-          expect(await first.json()).toEqual({ accepted: true, status: 'started' });
+          expect(await first.json()).toMatchObject({ accepted: true, status: 'started' });
           const queued = await send(queuedIngress, 'queued');
-          expect(await queued.json()).toEqual({ accepted: true, status: 'queued-conversation' });
+          expect(await queued.json()).toMatchObject({
+            accepted: true,
+            status: 'queued-conversation',
+          });
           const uploadDir = join(home, 'artifacts', 'uploads', 'web-test-abc');
           expect(await fsPromises.readdir(uploadDir)).toHaveLength(2);
           releaseFirst.resolve();
@@ -758,6 +761,46 @@ describe('POST /api/workflows/:name/run', () => {
         setMockArchonHome(originalHome);
         await removeTempTree(home);
       }
+    }
+  );
+
+  // The engine refuses a declared adoption beside the conversation's open runs (#6678); it can
+  // only do that when the route hands it the resolved declaration before writing anything.
+  test.each([
+    { mode: 'adopt' as const, field: 'adopt_run_id' },
+    { mode: 'supersede' as const, field: 'supersedes_run_id' },
+  ])(
+    'answers a declared $mode the engine refuses, writing and dispatching nothing',
+    async ({ mode, field }) => {
+      const reason = `Cannot ${mode} run 'run-1-full': this conversation already continues run 'x'.`;
+      mockFindConversationByPlatformId.mockImplementationOnce(async () => ({
+        ...MOCK_CONV,
+        codebase_id: 'cb-uuid-1',
+      }));
+      mockFindWorkflowRunsByIdPrefix.mockImplementationOnce(async ref => [
+        { ...MOCK_COMPLETED_RUN, id: ref + '-full' },
+      ]);
+      // The engine refuses only what it is told: a route that drops the declaration is admitted.
+      mockWorkflowStartRefusal.mockImplementationOnce(async start =>
+        start.declaredContinuation?.stamp.mode === mode &&
+        start.declaredContinuation.run.id === 'run-1-full'
+          ? reason
+          : undefined
+      );
+      mockHandleMessage.mockImplementationOnce(async () => {});
+
+      const { app, mockWebAdapter } = makeApp();
+      const response = await app.request('/api/workflows/fix-issue/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversationId: 'web-test-abc', message: 'Go', [field]: 'run-1' }),
+      });
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: reason });
+      expect(mockHandleMessage).not.toHaveBeenCalled();
+      expect(mockAddMessage).not.toHaveBeenCalled();
+      expect(mockWebAdapter.setConversationDbId).not.toHaveBeenCalled();
     }
   );
 

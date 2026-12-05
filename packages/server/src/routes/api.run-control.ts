@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import { type OpenAPIHono, createRoute, z } from '@hono/zod-openapi';
 import * as conversationDb from '@archon/core/db/conversations';
 import * as workflowDb from '@archon/core/db/workflows';
+import { requestEndTurn, type EndTurnRefusalReason } from '@archon/core/operations/end-turn';
 import { RunActionForbiddenError } from '@archon/core/operations/run-authorization';
 import {
   AbandonOwnerNotStoppedError,
@@ -17,7 +18,8 @@ import { signalWorkflowWaitRequestSchema } from '@archon/core/schemas/workflow-r
 import { createSqlWorkflowHost } from '@archon/core/workflows/sql-host';
 import { createWorkflowStore } from '@archon/core/workflows/store-adapter';
 import { TERMINAL_WORKFLOW_STATUSES } from '@archon/workflows/schemas/workflow-run';
-import { checkedResumeCursor } from '@archon/workflows/store';
+import { endTurnRequestSchema } from '@archon/workflows/end-turn-request';
+import { WorkflowRunDeleteRefusedError, checkedResumeCursor } from '@archon/workflows/store';
 import { isConversationOwnershipEnforced } from '../auth';
 import { resumeWorkflowRunFromServer } from '../services/workflow-resume-service';
 import type { OrchestratorDispatch } from './api-message-dispatch';
@@ -35,7 +37,28 @@ import {
   resetWorkflowNodeSessionsQuerySchema,
   resetWorkflowNodeSessionsResponseSchema,
   workflowRunActionResponseSchema,
+  deleteWorkflowRunResponseSchema,
 } from './schemas/workflow.schemas';
+
+/** The route's answer to a refused end-turn request. */
+function endTurnRefusal(c: Context, reason: EndTurnRefusalReason): Response {
+  switch (reason) {
+    case 'not_found':
+      return apiError(c, 404, 'Workflow run not found');
+    case 'nothing_stalled':
+      return apiError(c, 400, 'Run has no stalled tools or background work to end');
+    case 'unreadable_attention':
+      return apiError(c, 409, 'Run attention is unreadable');
+    case 'stalls_changed':
+      return apiError(
+        c,
+        409,
+        'The stalled tools changed since this request was prepared; review them and confirm again'
+      );
+    case 'not_running':
+      return apiError(c, 409, 'Run is no longer running; no end-turn request was recorded');
+  }
+}
 
 const cancelWorkflowRunRoute = createRoute({
   method: 'post',
@@ -106,6 +129,31 @@ const signalWorkflowWaitRoute = createRoute({
   },
 });
 
+const requestEndTurnRoute = createRoute({
+  method: 'post',
+  path: '/api/workflows/runs/{runId}/end-turn',
+  tags: ['Workflows'],
+  summary: 'Record a request to end stalled tool turns without cancelling the run',
+  request: {
+    params: z.object({ runId: z.string() }),
+    body: {
+      content: { 'application/json': { schema: endTurnRequestSchema } },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: workflowRunActionResponseSchema } },
+      description: 'End-turn request recorded',
+    },
+    400: jsonError('Run has no stalled tools or background work to end'),
+    403: jsonError('Run action forbidden'),
+    404: jsonError('Not found'),
+    409: jsonError('The run stopped, its stalls changed, or its attention became unreadable'),
+    500: jsonError('Server error'),
+  },
+});
+
 const abandonWorkflowRunRoute = createRoute({
   method: 'post',
   path: '/api/workflows/runs/{runId}/abandon',
@@ -129,12 +177,12 @@ const deleteWorkflowRunRoute = createRoute({
   method: 'delete',
   path: '/api/workflows/runs/{runId}',
   tags: ['Workflows'],
-  summary: 'Delete a workflow run and its events',
+  summary: 'Delete a workflow run, its events and its files',
   request: { params: z.object({ runId: z.string() }) },
   responses: {
     200: {
-      content: { 'application/json': { schema: workflowRunActionResponseSchema } },
-      description: 'Deleted',
+      content: { 'application/json': { schema: deleteWorkflowRunResponseSchema } },
+      description: 'Deleted; files lists any of its paths still on disk',
     },
     400: jsonError('Bad request'),
     403: jsonError('Run action forbidden'),
@@ -192,6 +240,19 @@ export function registerRunControlRoutes(
     signalWorkflowWait,
     abandonWorkflow,
   } = operations;
+  // Ending a turn follows the cancel rule, but the refusal names what the caller asked for.
+  const assertEndTurnAllowed = async (
+    run: Parameters<WorkflowOperations['assertRunActionAllowed']>[0],
+    actor: Parameters<WorkflowOperations['assertRunActionAllowed']>[1]
+  ): Promise<void> => {
+    try {
+      await assertRunActionAllowed(run, actor, 'cancel');
+    } catch (error) {
+      if (error instanceof RunActionForbiddenError)
+        throw new RunActionForbiddenError('cancel', run.user_id, 'end a stalled turn on');
+      throw error;
+    }
+  };
 
   // POST /api/workflows/runs/:runId/cancel - Cancel a workflow run through the shared
   // owner-checked cancel: a pending run no process is starting is cancelled before it
@@ -245,16 +306,6 @@ export function registerRunControlRoutes(
           `Cannot resume from web UI: the run's parent conversation is not a web conversation. Use \`archon workflow resume ${runId}\` from the CLI.`
         );
       }
-      if (!run.working_path) {
-        // A run that failed at launch never got a checkout. The orchestrator refuses
-        // its resume in the parent conversation (dispatch/request.ts), which the run
-        // page does not show, so refuse here instead of answering 200.
-        return apiError(
-          c,
-          400,
-          `Cannot resume ${run.workflow_name}: the run stopped before it got a checkout, so there is nothing to resume. Start a new run instead.`
-        );
-      }
       const resumeMessage = `/workflow resume ${run.id}`;
       // Resume executes as the user who clicked resume (sender-first, #1982),
       // not the conversation creator. Undefined on solo installs → fallback.
@@ -301,6 +352,27 @@ export function registerRunControlRoutes(
       if (error instanceof RunActionForbiddenError) return apiError(c, 403, error.message);
       getLog().error({ err: error, runId, event }, 'signal_workflow_wait_api_failed');
       return apiError(c, 500, 'Failed to signal workflow wait');
+    }
+  });
+
+  registerOpenApiRoute(requestEndTurnRoute, async c => {
+    const runId = c.req.param('runId') ?? '';
+    try {
+      const request = getValidatedBody(c, endTurnRequestSchema);
+      const store = createWorkflowStore();
+      const run = await store.getWorkflowRun(runId);
+      if (!run) return apiError(c, 404, 'Workflow run not found');
+      await assertEndTurnAllowed(run, await resolveRunActor(c));
+      const result = await requestEndTurn(store, runId, request.stalls);
+      if (result.kind === 'refused') return endTurnRefusal(c, result.reason);
+      return c.json({
+        success: true,
+        message: `Recorded an end-turn request for ${result.nodes.join(', ')}. A live owner ends the observed stall if it is still active.`,
+      });
+    } catch (error) {
+      if (error instanceof RunActionForbiddenError) return apiError(c, 403, error.message);
+      getLog().error({ err: error, runId }, 'api.workflow_run_end_turn_failed');
+      return apiError(c, 500, 'Failed to record end-turn request');
     }
   });
 
@@ -365,10 +437,20 @@ export function registerRunCleanupRoutes(
           `Cannot delete workflow in '${run.status}' status — cancel it first`
         );
       }
-      await deleteWorkflowRun(runId, actor);
-      return c.json({ success: true, message: `Deleted workflow run: ${run.workflow_name}` });
+      const files = await deleteWorkflowRun(runId, actor);
+      const failed = files.failed.length;
+      const message =
+        failed === 0
+          ? `Deleted workflow run: ${run.workflow_name}`
+          : `Deleted workflow run: ${run.workflow_name}, but ${String(failed)} of its file path(s) could not be removed (see files.failed). Once the cause is fixed, archon workflow cleanup --orphans --yes removes them, once each is 6 hours past its last change.`;
+      return c.json({
+        success: true,
+        message,
+        files,
+      });
     } catch (error) {
       if (error instanceof RunActionForbiddenError) return apiError(c, 403, error.message);
+      if (error instanceof WorkflowRunDeleteRefusedError) return apiError(c, 400, error.message);
       getLog().error({ err: error, runId }, 'api.workflow_run_delete_failed');
       return apiError(c, 500, 'Failed to delete workflow run');
     }
@@ -441,7 +523,7 @@ async function resumeHeadlessRun(
     undefined,
     checkedResumeCursor(run)
   );
-  if (headless.kind === 'waiting_for_capacity' || headless.kind === 'resource_busy')
+  if (headless.kind !== 'resumed' && headless.kind !== 'not_resumed')
     return apiError(c, 409, headless.message);
   if (headless.kind === 'not_resumed') {
     return apiError(

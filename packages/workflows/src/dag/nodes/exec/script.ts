@@ -2,6 +2,7 @@ import { scriptInvocation } from '../../../script-invocation';
 import {
   hostSpawnFailure,
   isSubprocessTimeout,
+  subprocessCredentialValues,
   type RawSubprocessRejection,
 } from '../../../subprocess';
 import { finishNodeExecution } from '../../../node-execution';
@@ -23,6 +24,7 @@ import {
   isInlineScript,
   formatHostSpawnFailure,
   formatSubprocessFailure,
+  retainStreamTail,
 } from '../../../executor-shared';
 import { safeSendMessage, type SendMessageContext } from '../../../platform-messages';
 import { getLog } from '../../log';
@@ -41,7 +43,7 @@ import {
 /**
  * Execute a script (TypeScript via bun or Python via uv) DAG node.
  * Supports both inline code snippets and named scripts discovered from .archon/scripts/.
- * stdout is captured and trimmed as the node output; stderr is logged as a warning.
+ * stdout is captured and trimmed as the node output; stderr's bounded tail is logged as a warning.
  */
 export async function executeScriptNode(
   ctx: RunLayersContext,
@@ -82,6 +84,33 @@ export async function executeScriptNode(
 }
 
 type ScriptInvocation = ReturnType<typeof scriptInvocation>;
+
+/**
+ * Resolve a named script once for an agent node's tool, so each call of the tool goes
+ * straight to {@link runScript}. `credentialValues` is the set those runs redact.
+ * @throws Error when the script cannot be resolved; RunSourceUnreadableError as a script node does.
+ */
+export async function prepareToolScript(
+  ctx: RunLayersContext,
+  node: ExecNode,
+  execution: NodeExecutionRecord
+): Promise<{
+  invocation: ScriptInvocation;
+  env: NodeJS.ProcessEnv;
+  credentialValues: readonly string[];
+}> {
+  const listings = await writeInvocationListings(ctx);
+  const source = await captureScriptSource(ctx, node.script, execution.path);
+  const invocation = resolveScriptInvocation(ctx, node, node.script, source.namedScripts);
+  if ('errorMsg' in invocation) throw new Error(invocation.errorMsg);
+  const env = scriptEnvironment(ctx, node, listings, execution);
+  const credentialValues = subprocessCredentialValues(ctx.execContext, {
+    env,
+    protectedEnvKeys: ctx.config.protectedEnvKeys,
+    protectedCredentialValues: ctx.config.protectedCredentialValues,
+  });
+  return { invocation, env, credentialValues };
+}
 
 /** Discovered named scripts, the discovery error, or undefined for an inline script. */
 interface ScriptSource {
@@ -288,7 +317,7 @@ async function recheckNamedScriptSource(
   }
 }
 
-async function runScript(
+export async function runScript(
   ctx: RunLayersContext,
   node: ExecNode,
   { command, args, input }: ScriptInvocation,
@@ -322,12 +351,15 @@ async function runScript(
   // Trim trailing newline from stdout (common shell behavior)
   const trimmedStdout = stdout.replace(/\n$/, '');
 
-  if (stderr.trim()) {
-    getLog().warn({ nodeId: node.id, stderr: stderr.trim() }, 'script_node_stderr');
+  // The node may write up to the output limit to stderr; relay only the bounded tail
+  // the retained evidence keeps, so a verbose success cannot flood a chat or the log.
+  const stderrTail = retainStreamTail(stderr);
+  if (stderrTail) {
+    getLog().warn({ nodeId: node.id, stderr: stderrTail }, 'script_node_stderr');
     await safeSendMessage(
       ctx.platform,
       ctx.conversationId,
-      `Script node '${node.id}' stderr:\n\`\`\`\n${stderr.trim()}\n\`\`\``,
+      `Script node '${node.id}' stderr:\n\`\`\`\n${stderrTail}\n\`\`\``,
       scriptMessageContext(ctx, node)
     );
   }

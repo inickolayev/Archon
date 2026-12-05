@@ -23,7 +23,7 @@ if (command === 'metadata') {
         forge: mode === 'github-origin' ? 'github' : 'test',
         hosts: ['forge.example'],
         capabilities:
-          mode === 'unsupported'
+          mode === 'unsupported' || mode === 'remedies'
             ? []
             : [
                 'resolve',
@@ -32,6 +32,9 @@ if (command === 'metadata') {
                 ...(mode === 'access' ? ['pr.view'] : []),
               ],
         token_env: mode === 'token' || mode === 'access' ? ['TEST_FORGE_TOKEN'] : [],
+        ...(mode === 'remedies'
+          ? { remedies: { unsupported_op: 'Run the fixture upgrade.' } }
+          : {}),
       })
     );
   process.exit(0);
@@ -50,6 +53,7 @@ if (mode === 'environment') {
   const child = spawn(process.execPath, [join(import.meta.dir, 'heartbeat-process.ts')], {
     stdio: 'ignore',
     detached: process.platform === 'win32',
+    windowsHide: true,
   });
   if (pidFileAt >= 0 && child.pid !== undefined)
     writeFileSync(args[pidFileAt + 1], String(child.pid));
@@ -65,7 +69,35 @@ if (mode === 'environment') {
     remote?: string;
     repo?: { host: string; path: string };
     selector?: { repo: { host: string; path: string } };
+    ref?: { repo: { host: string; path: string }; number: number };
+    revision?: string;
   };
+  if (mode === 'checks') {
+    // A forge with repository a/b whose pull request N has head `head-N`: `checks.state`
+    // answers for the pull request and commit it was asked about.
+    const value =
+      input.op === 'resolve'
+        ? {
+            kind: 'resolved',
+            forge: 'test',
+            repo: { host: 'forge.example', path: 'a/b' },
+            plugin: { name, version: '1.0.0' },
+          }
+        : {
+            ref: input.ref,
+            revision: input.revision ?? `head-${String(input.ref?.number)}`,
+            units: [],
+            summary: {
+              state: 'none',
+              counts: { total: 0, green: 0, red: 0, pending: 0, gated: 0, unknown: 0 },
+            },
+            required: null,
+          };
+    process.stdout.write(
+      JSON.stringify({ operationId: input.operationId, ok: true, result: { op: input.op, value } })
+    );
+    process.exit(0);
+  }
   if (mode === 'access') {
     // A forge that accepts only the token `accepted`, and has no repository `missing/repo`.
     // It answers the check's reads and nothing else.

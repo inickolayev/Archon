@@ -8,19 +8,18 @@
  * still reads every record a newer one writes.
  */
 import { z } from 'zod';
+import { RUN_ID_PATTERN } from '@archon/paths/archon-paths';
 
 export const metricNameSchema = z
   .string()
   .max(128)
   .regex(/^[a-z0-9_]+(\.[a-z0-9_]+)*$/, 'must be dot-separated lowercase segments of [a-z0-9_]');
 
-/** Run ids are UUIDs, or 32 hex characters on rows written before ids had dashes. */
-const runIdSchema = z
+export const metricUnitSchema = z
   .string()
-  .regex(
-    /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/,
-    'must be a run id'
-  );
+  .regex(/^[a-z0-9_%/.-]{1,32}$/, 'must be 1-32 characters of [a-z0-9_%/.-]');
+
+const runIdSchema = z.string().regex(RUN_ID_PATTERN, 'must be a run id');
 
 const DIMENSION_KEY_RULE =
   'must be a lowercase letter, then up to 31 lowercase letters, digits or underscores';
@@ -48,7 +47,7 @@ const isoTimeSchema = z
 
 const recordFields = {
   name: metricNameSchema,
-  unit: z.string().regex(/^[a-z0-9_%/.-]{1,32}$/, 'must be 1-32 characters of [a-z0-9_%/.-]'),
+  unit: metricUnitSchema,
   subject: z.string().max(256).nullable(),
   /** When the outcome happened; defaults to the node's completion time. */
   at: isoTimeSchema.optional(),
@@ -329,6 +328,8 @@ const metricInstrumentReportSchema = z.object({
   measured_by: z.array(z.string()),
   /** The sum for a `count`, the mean for a `score`. */
   value: z.number(),
+  /** Median for this instrument across the window, present for scores only. */
+  median: z.number().optional(),
   n: z.number().int(),
   /** Wilson's interval when every value is 0 or 1, otherwise the t interval of the mean. */
   interval: metricIntervalSchema,

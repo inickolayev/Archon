@@ -59,7 +59,6 @@ Each stage picks its model from a concern alias, falling back to the tier it has
 | `@discoveries` | the discoveries decision | `large` |
 | `@split` | the split queue's slicing | `large` |
 | `@test-value-judge` | the test-value metric's judge | `large` |
-| `@review-eval-judge` | the review bench's judge | `large` |
 
 ```bash
 archon ai alias set @reviewer codex gpt-6.1-sol                                   # every run
@@ -81,6 +80,12 @@ Delivery decides which remote holds a repository by the remote's configured URL,
 Each issue has a work item: the state document `work/<number>` in the project's state scope, read with `archon state get work/<number>`. The document is the item's state: its trust, stage, triage fields, the related work triage found (overlapping issues, earlier attempts and merged changes on the same surface), promotion, claim, a short history, and each queue's record under `facts`. The issue's pack labels mirror it. A label a person adds is a request, never the state.
 
 A run that works one issue is on that issue's engine item, `issue-<number>`: intake, re-triage, every build round, and every merge run. `archon workflow runs --item issue-<number>` lists them with their questions and answers. A pass over many issues (the split queue, a scheduled build pick, the merge stage's backstop) is on no item.
+
+Each workflow declares what its ending means for the item, and [`archon workflow attention`](/guides/workflow-triggers/#when-nothing-follows-a-run) reads it:
+
+- **Ended.** A build run that ends `parked` and a merge run that ends `merged` or `parked` end the item. It leaves the attention queue, `archon workflow runs --item issue-<number>` shows the end, and a later run on the item opens it again.
+- **Not a step.** `archon-build-pick`, `archon-merge-pick`, `archon-split`, `archon-discoveries` and the metrics workflows observe. One that starts on an item, as the pick after a build run and the drain after a merge do, neither stops nor ends it, and a failed one is not listed on it.
+- **Stopped.** Every other ending that leaves no ask and no wait, and that no binding follows with a run on the item, lists the item as `stopped` with the run's summary until a run starts on it. A failed run is listed the same way. Some stops wait for a person: an item intake left at `needs_maintainer`, `needs_contract` or `blocked`. Some wait for a pass and clear when it starts the item: a build run's `continue` until a pick starts the next round, and a merge run that waits on a red base branch until the backstop starts it. An item intake routed `split` stays listed after the split queue filed its issues, because that pass is on no item; end it with [`archon workflow end`](/reference/cli/#workflow-end) once nothing more will happen on it. An intake run that changed nothing (`unchanged`, `idle`, `new`) is listed too, and so is one that ends `close`: the issue it closed can be another than the one its item names, so it ends nothing.
 
 Intake and the split queue claim an item with a conditional write, in one order: most urgent, then most important, then smallest, then oldest. An untriaged item sorts after triaged ones, oldest first. The build queue and the merge stage claim nothing: each build run and each merge run is on its issue's item, and the engine [admits one run of a workflow per item](/guides/workflow-triggers/#one-run-of-a-workflow-per-item), so two runs never build one issue. `archon-build-pick` starts the builds in the same order.
 
@@ -116,13 +121,13 @@ Two bindings in the GitHub source plugin's configuration start intake: `intake-i
 ### What gets built
 
 - **Waiting items.** An item waits for the build queue when its work item's stage is a ready route (deliver, continue, plan or investigate) and the queue has not recorded it, or recorded it as waiting for its next round. A `split` item is the split queue's. A re-triage after the queue's last round began starts the item over, and the merge queue leaves such an item alone until that round ends. The queue writes no labels.
-- **One run, one issue.** A build run builds the issue `--input number=<n>` names and must be on that issue's item: `archon workflow run archon-build-queue --input number=42 --item issue-42`. The engine admits one build run per item, including while one is paused on a question, so a second start for the issue waits or is skipped. One launch per issue lets you choose what a run builds and, with the launch's config, which provider builds it. A run refuses before any agent, with why, when it is on another item or none, the issue has no work item, its work item belongs to another repository, or its stage and build status show it does not wait.
+- **One run, one issue.** A build run builds the issue `--input number=<n>` names and must be on that issue's item: `archon workflow run archon-build-queue --input number=42 --item issue-42`. The engine admits one build run per item, so a second start for the issue waits or is skipped. One launch per issue lets you choose what a run builds and, with the launch's config, which provider builds it. A run refuses before any agent, with why, when it is on another item or none, the issue has no work item, its work item belongs to another repository, or its stage and build status show it does not wait.
 - **The pick.** `archon-build-pick` lists every waiting item in pickup order and fires your `build-queue` binding once for each, on the issue's item. The binding admits as many as its capacity has free slots and skips the rest, and the engine skips an issue a build run already holds, so a pick holds no build slot and an item still building, or one that found no slot, is fired again by the next pick. A pick runs on its schedule, and the engine starts one when a build run ends (`build-pick-after-build`), so a freed slot and an item's next round do not wait for the schedule. A build run that failed or was cancelled no longer holds its item, so the next scheduled pick starts the item again.
 - **A message.** A pick with a message, such as `archon workflow run archon-build-pick "build the retry fix"`, has an agent resolve the message through the forge's reads to one typed decision:
   - build one issue, whose build run the pick starts, refusing with why when the issue does not wait;
   - choose between several, which pauses as an attention item labelled `kind: pick`, recommending the issue the message most likely means, and starts the build of the issue you pick;
   - write a [work order](#work-orders) for several issues to build, starting none of them;
-  - file new work no issue covers, such as a pasted brief or a file, as an issue, and hand it to `archon-intake` detached, so the run builds nothing;
+  - file new work no issue covers, such as a pasted brief or a file, as an issue, and hand it to `archon-intake` through your `intake` binding, so the run builds nothing;
   - refuse the run with the agent's reason.
 
   A message that explicitly asks for several issues to be built together, such as "build #122 and #123 in one pull request", files one combined issue carrying each original's contract. Its `Delivered together` section lists the originals, and the delivery's pull request references and closes them with it. The agent never groups issues the message did not ask to group. Scripts claim, write and file only what the agent declared. A run with a `number` ignores its message.
@@ -131,7 +136,7 @@ Two bindings in the GitHub source plugin's configuration start intake: `intake-i
 ### How a round runs
 
 - **Route.** The route agent is the one judge before a round spends. Intake triaged the item, and the round does not triage it again. The agent checks that a run can start from the issue body, read with its dated "Current scope" sections, and that triage's verdict still holds on the current checkout, asking for a re-triage when it does not. It proves a bug's symptom before the item's first round, declares the round's route, and writes the brief the round starts from. A bug that needs a browser is reproduced with the browser tool the UI check policy names (`playwright-cli`, or `agent-browser`, which Archon's Docker image ships). The route is triage's on the item's first round. A later round that continues its pull request is `continue`, and goes back to `plan` only when a review asked for a different design or the scope changed.
-- **The pull request.** The queue reports the open pull request in the item's repository as the candidate, and the route agent declares whether the round continues it, unless a dated scope section or a recorded answer supersedes it. Delivery finishes a continued pull request whichever route the round takes, pushing onto its head so the same pull request updates. A superseded one is never checked out or pushed to: the round starts fresh, refusing a checkout that is not on the default branch, and its brief asks for the old pull request to be closed as superseded once the replacement opens. A closed or merged pull request, or one from a fork, is asked about; a round launched anyway never continues it. A round that continues none opens its pull request from `build/<issue>-<slug>-<run>`, a name never reused.
+- **The pull request.** The queue reports the open pull request in the item's repository as the candidate, and the route agent declares whether the round continues it, unless a dated scope section or a recorded answer supersedes it. Delivery finishes a continued pull request whichever route the round takes, pushing onto its head so the same pull request updates. A superseded one is never checked out or pushed to: the round starts fresh, refusing a checkout that is not on the run's base branch (the item's landing branch when it has one), and its brief asks for the old pull request to be closed as superseded once the replacement opens. A closed or merged pull request, or one from a fork, is asked about; a round launched anyway never continues it. A round that continues none opens its pull request from `build/<issue>-<slug>-<run>`, a name never reused.
 - **One round.** A round is `archon-ship` after its triage: investigate or plan when the route needs it, then the delivery tail.
 - **The first review of a continued pull request.** A round that continues a pull request an earlier round already reviewed does not review it from the start. Its first review gets the report that round published. It checks that report's findings and reviews what changed since the commit it reviewed. Each published review is kept in its run's artifacts under `review/published/`: the report, its findings and the commit it reviewed. The queue finds that set in the artifacts of the item's earlier rounds: it must name the commit the pull request's review comment names and hold the report that comment shows. The first review reads the whole change when the pull request has no review comment from a maintainer account, when no earlier round on this machine kept that review (another install published it, a review run by hand replaced it, or the artifacts are gone), or when the pull request's history was rewritten after the review. To get a full review of a pull request the queue would continue, run `archon-review` on it yourself without `prior_report`: its report replaces the comment, so the queue's next round reviews the whole change too.
 - **The decision.** An agent reads how the round ended and decides:
@@ -140,9 +145,9 @@ Two bindings in the GitHub source plugin's configuration start intake: `intake-i
   - `ask`.
 
   Before any `continue`, the agent compares the whole change with the contract's shape, and asks when a correction would add machinery the contract does not name. It never continues a pull request that changed nothing material since its last review, no commits or only cosmetic edits; that round ends as done or ask by the same rules.
-- **The next round.** A `continue` leaves the item waiting for its next round. The run ends with the decision as its outcome (`continue`, `ready` or `parked`, after an answer too), the `build-pick-after-build` binding starts a pick, and the pick starts the round. Without that binding the item waits for the scheduled pick.
+- **The next round.** A `continue` leaves the item waiting for its next round. The run ends with the decision as its outcome (`continue`, `ready`, `parked` or `asked`), the `build-pick-after-build` binding starts a pick, and the pick starts the round. Without that binding the item waits for the scheduled pick.
 - **Round cap.** When a round ends wanting another and `round_limit` rounds (default 3) have run since the item's scope last changed, by a re-triage or a maintainer's answer, the agent also compares their reviews. Each round finding new defects asks the scope question instead of running another round.
-- **Writes.** The queue refuses an attention item without the choice it recommends, pushes the commits the round left unpushed (never forcing, and reading the remote head back), then records the decision on the work item and releases the claim, in one conditional write. A run that asks keeps its claim while it is paused.
+- **Writes.** The queue pushes the commits the round left unpushed (never forcing, and reading the remote head back), then records the decision on the work item in one conditional write.
 - **An already reviewed pull request.** When the route agent finds the pull request already reviewed Ready at its current head, the queue takes it out of draft without another round, checking the head before and after. A head that changed in between fails the run and puts the pull request back to draft. If that correction fails too, the failure reports the observed head, state and draft status: inspect the pull request, restore draft if it is still open and ready, and review its current head before marking it ready. The merge queue still owns the exact-head review and merge checks.
 - **Dead rounds.** A run that ended before it recorded its round, by failing or being cancelled, leaves the item waiting, and the next round does not know a pull request that run opened. Resume a failed run with `archon workflow resume <run-id>` so it records its own round. After a run you abandoned, re-triage the item: triage looks for the pull request and routes the item to continue it.
 - **An unresolved pull request create.** When a round's pull request create was submitted but no pull request could be verified, the delivery reports `pr_create_unresolved`. The build queue then refuses to select another pull request or branch for the item until a newer triage settles it: it names the reconciled pull request, or names none and the next round opens one.
@@ -150,15 +155,15 @@ Two bindings in the GitHub source plugin's configuration start intake: `intake-i
 
 ### What it asks
 
-An unclear decision pauses the run as one attention item labelled `stage: build` and `kind: route`, `kind: stop` or `kind: scope`, with the issue number as `item` and its pull request's as `pr`. The deciding agent writes the item, and it reaches you as written: a question whose first sentence names the issue and the decision and which carries the evidence, what happens if nobody answers and the links; the options and what each does; and a recommendation with its reason and confidence. No script checks the item first. One the wait cannot ask, because two options share an id or the recommendation names no option, fails the run after the item is recorded as asking: abandon that run and re-triage the item.
+An unclear decision ends the run `asked`, with one ask left on the issue's item, so a question that waits overnight holds no run. The deciding agent writes the ask, and it reaches you as written: a question that names the issue and the decision; its context, with the evidence, what happens if nobody answers and the links; the options, what each does and costs; and a recommendation with its reason. An ask the engine cannot open, because two options share an id or the recommendation names no option, fails the run at its end, after the item is recorded as asking: re-triage the item.
 
-The answer is one declared choice, or `other`, which every item offers: its text says what to do instead and becomes the ruling, and the item continues from it. The queue never reads the answer's prose for a decision. It writes the choice's ruling and your words into the issue body as one dated "Current scope" section, reads it back, and records the answer.
+Answer it with `archon workflow answer --ref ask:<id>`. The answer is one declared choice, or `other`, which every ask offers: its text says what to do instead and becomes the ruling, and the item continues from it. Every answer starts the issue's next build run through the `build-after-answer` binding. That run reads the chosen option's effect by its id, never from the answer's prose, writes the choice's ruling and your words into the issue body as one dated "Current scope" section, reads it back, and records the answer, all before any agent reads the issue.
 
-- A `continue` choice leaves the item waiting for its next round, which the pick the engine starts when the run ends starts.
+- A `continue` choice runs the next round in that same run.
 - A `ready` choice hands the pull request to the merge queue as it stands, as after a maintainer finished it by hand. The merge gate still checks it. An item with no pull request refuses the answer.
 - A `park` choice stops working the item until a re-triage.
 
-A run cancelled while it waits leaves the item asking, and only a re-triage starts it over. The same holds for a run abandoned after the wait refused its question. `archon workflow runs --open` lists a failed run nothing has adopted.
+A withdrawn ask starts nothing and leaves the item asking; only a re-triage starts it over. Without the `build-after-answer` binding an answer starts nothing either.
 
 ### What it records
 
@@ -166,9 +171,9 @@ The work item's `facts.build` holds the item's status, which says who owns it: t
 
 ### Its bindings
 
-Four bindings run the queue. `build-queue` starts one build run for one issue and has no schedule: picks fire it. Each run changes its checkout, so it launches in a worktree, with `overlap: skip` and a capacity of 10. That number is how many issues are built at once, and it is a starting point: set `concurrency.resources.<resource>` in the install's config to what the machine and the provider's rate limits carry. `build-after-intake` starts the same workflow under the same resource when an intake run routes its issue. `build-pick` starts a pick every 30 minutes, and `build-pick-after-build` starts one when a build run ends. The pack README's [Let it run on its own](https://github.com/coleam00/Archon/blob/dev/.archon/workflows/sdlc/README.md#10-let-it-run-on-its-own) says what to look at.
+Five bindings run the queue. `build-queue` starts one build run for one issue and has no schedule: picks fire it. Each run changes its checkout, so it launches in a worktree, with `overlap: skip` and a capacity of 10. That number is how many issues are built at once, and it is a starting point: set `concurrency.resources.<resource>` in the install's config to what the machine and the provider's rate limits carry. `build-after-intake` starts the same workflow under the same resource when an intake run routes its issue, and `build-after-answer` when its question is answered, queued rather than skipped, since the answer is the only start the item gets. `build-pick` starts a pick every 30 minutes, and `build-pick-after-build` starts one when a build run ends. A pick that starts intake, for new work its message files, a work order's untriaged members or a blocked item it sends back, fires the fire-only `intake` binding, under intake's resource. The pack README's [Let it run on its own](https://github.com/coleam00/Archon/blob/dev/.archon/workflows/sdlc/README.md#10-let-it-run-on-its-own) says what to look at.
 
-The pick's `build_queue_binding` input names the `build-queue` file, and the pick refuses to run without it. A binding set written before the pick has a scheduled `build-queue` and no pick: write the four again with `archon pack bindings sdlc --only build-queue,build-after-intake,build-pick,build-pick-after-build --force`, remove the old `build-queue` schedule, schedule `build-pick`, and register the run-ended files with `archon trigger add`. A scheduled start of `archon-build-queue` names no issue and is refused.
+The pick's `build_queue_binding` input names the `build-queue` file, and the pick refuses to run without it. Its `intake_binding` input names the `intake` file; a pick node that would start intake refuses while it is empty. Pick files written before `intake` existed lack it: write `intake`, `build-pick` and `build-pick-after-build` again with `--only` and `--force`. A binding set written before the pick has a scheduled `build-queue` and no pick: write the four again with `archon pack bindings sdlc --only build-queue,build-after-intake,build-pick,build-pick-after-build --force`, remove the old `build-queue` schedule, schedule `build-pick`, and register the run-ended files with `archon trigger add`. A scheduled start of `archon-build-queue` names no issue and is refused.
 
 A build round starts as soon as intake routes an issue only when the intake run is on the issue's item and `build-after-intake` is registered. Intake bindings written before the item mapping start runs on no item, which hand nothing on: write `intake-issues` and `intake-labels` again with `--only` and `--force`, replace their entries in the source plugin's configuration, and register `build-after-intake` with `archon trigger add`.
 
@@ -234,7 +239,9 @@ The run refuses before it starts when the forge plugin lacks an operation the st
 
 ### What it reads
 
-The run reads the pull request's head, how many commits of the default branch it lacks, whether it merges cleanly, CI and unresolved review threads at the head, and the review verdict. Every read that names a commit must name the head. Under [`ci: none`](#pack-settings) it also reads the latest validation the item's build rounds recorded: the commit and whether it passed.
+The stage judges and merges against the base branch: the branch the issue's item lands on ([`workflow landing`](/reference/cli/#workflow-landing)), else the default branch.
+
+The run reads the pull request's head, how many commits of the base branch it lacks, whether it merges cleanly, CI and unresolved review threads at the head, and the review verdict. Every read that names a commit must name the head. Under [`ci: none`](#pack-settings) it also reads the latest validation the item's build rounds recorded: the commit and whether it passed.
 
 Only a review comment a listed maintainer wrote counts (`.archon/sdlc/policy/maintainers.json` on the default branch); verdicts from other authors are ignored. So the login that authors the pack's published reviews must be on the list, and anyone on it can publish a verdict that passes the gate. A pull request with two trusted review comments has no verdict.
 
@@ -244,26 +251,26 @@ A failed read fails the run, and the item stays as it was. The [backstop](#the-s
 
 One agent decides the pull request. The stage never pushes, never changes its checkout and never waits for CI.
 
-- **Merge.** A Ready pull request with green CI that the forge reports merges cleanly into the default branch merges, even when it is behind.
-- **Return.** What the build queue can fix goes back to it with a brief: a verdict that is not Ready or is for another commit (a push after the review), a conflict with the default branch, an unresolved thread that raises a defect in the change, and red the change caused. On a conflict the round merges the default branch in and resolves it, regenerating generated files with their owning script.
+- **Merge.** A Ready pull request with green CI that the forge reports merges cleanly into the base branch merges, even when it is behind.
+- **Return.** What the build queue can fix goes back to it with a brief: a verdict that is not Ready or is for another commit (a push after the review), a conflict with the base branch, an unresolved thread that raises a defect in the change, and red the change caused. On a conflict the round merges the base branch in and resolves it, regenerating generated files with their owning script.
 - **Rerun.** Red CI in code a pull request does not touch gets one rerun of its failed jobs, counted only when the forge reports it applied. The record stores the head it re-ran at, so the stage never reruns twice at one head, and the run ends waiting for a check there. Red again after it counts as the change's, and the pull request goes back.
-- **Ask.** An unclear pull request is asked about as soon as its verdict is Ready at its head, even while its CI is pending or it conflicts. The approval is pinned to that head and the run the answer starts merges it once the gate passes. An approval carries to a later head only when the agent judges that everything since the approved head is merges of the default branch and their conflict resolutions, and the verdict is Ready at the later head. Any doubt voids it.
-- **Wait.** A pull request whose checks still run, or that a red default branch holds back, waits. The run ends and holds nothing; see [what it waits for](#what-it-waits-for).
+- **Ask.** An unclear pull request is asked about as soon as its verdict is Ready at its head, even while its CI is pending or it conflicts. The approval is pinned to that head and the run the answer starts merges it once the gate passes. An approval carries to a later head only when the agent judges that everything since the approved head is merges of the base branch and their conflict resolutions, and the verdict is Ready at the later head. Any doubt voids it.
+- **Wait.** A pull request whose checks still run, or that a red base branch holds back, waits. The run ends and holds nothing; see [what it waits for](#what-it-waits-for).
 
 The agent measures the diff with git against the merge base, not the forge's counts.
 
 ### The gate
 
-The agent declares whether the pull request merges. A script node then reads the pull request and the default branch fresh and merges it through one gate, which refuses unless:
+The agent declares whether the pull request merges. A script node then reads the pull request and the base branch fresh and merges it through one gate, which refuses unless:
 
 - the verdict says Ready for the head;
 - what the [`ci` setting](#pack-settings) trusts passes at the head: green CI, or a passing validation recorded at that head;
-- the default branch's CI is not red (pending does not hold a merge);
-- the pull request is open, not a draft, into the default branch, at the head the agent named;
-- that head contains the default branch's head, or the forge reports it merges cleanly;
+- the base branch's CI is not red (pending does not hold a merge);
+- the pull request is open, not a draft, into the base branch, at the head the agent named;
+- that head contains the base branch's head, or the forge reports it merges cleanly;
 - under `merge_lane: manual`, or when the pull request changes a path `protected_paths` matches, the work item holds a maintainer's approval at exactly that head.
 
-Open review threads are the agent's judgment, not the gate's: it holds a merge only for a thread that raises a defect in code the pull request changes or makes reachable. The gate merges pinned to that head, by squash unless `--input merge_method=merge` asks for a merge commit. A merge moves the default branch, so the forge may not have computed the next pull request's merge yet: the script reads it again a few times before it refuses. A pull request the gate refuses, or whose merge the forge cannot verify, as when it queues merges, is recorded as waiting with the gate's reasons, and a later run decides it again.
+Open review threads are the agent's judgment, not the gate's: it holds a merge only for a thread that raises a defect in code the pull request changes or makes reachable. The gate merges pinned to that head, by squash unless `--input merge_method=merge` asks for a merge commit. A merge moves the base branch, so the forge may not have computed the next pull request's merge yet: the script reads it again a few times before it refuses. A pull request the gate refuses, or whose merge the forge cannot verify, as when it queues merges, is recorded as waiting with the gate's reasons, and a later run decides it again.
 
 The forge, not the agent, says what merged: a pull request that reads back merged after the agent ran is recorded merged at the head the forge merged, whatever was declared, and a closed one is parked.
 
@@ -271,16 +278,11 @@ Before merging, the agent rechecks the pull request's closing keyword against th
 
 ### What it waits for
 
-A run that cannot merge yet ends with outcome `waiting`. It holds no slot, no session and no claim while the item waits. When the forge will report what it waits for, the run leaves a [wait](/reference/workflow-language/#waits-what-an-item-waits-for-outside-archon) on the item, and a completed check at exactly that commit starts the stage again:
+A run that cannot merge yet ends with outcome `waiting`. It holds no slot, no session and no claim while the item waits. When its checks are pending at its head under `ci: forge`, or the agent just re-ran them, the run leaves a `checks` [wait](/reference/workflow-language/#waits-what-an-item-waits-for-outside-archon) on the item about that head commit, and a completed check at exactly that commit starts the stage again.
 
-| Wait | About | Left when |
-| --- | --- | --- |
-| `checks` | the pull request's head commit | its checks are pending there under `ci: forge`, or the agent just re-ran them |
-| `base-checks` | the default branch's head commit | the default branch's CI is red |
+A check at any other commit, such as an older head, meets no wait and starts nothing. Each completed check is its own event, so a run woken while other checks still run waits again without the agent. A red check wakes the agent. Each wait is expected within 60 minutes; past that the item is listed in `archon workflow attention` as an overdue wait, and the next backstop pass starts it.
 
-A check at any other commit, such as an older head, meets neither and starts nothing. Each completed check is its own event, so a run woken while other checks still run, or while the default branch is still red at that commit, waits again without the agent. A red check wakes the agent. Each wait is expected within 60 minutes; past that the item is listed in `archon workflow attention` as an overdue wait, and the next backstop pass starts it.
-
-A red default branch asks nobody. Nothing merges, the run's summary and a notice labelled `kind=base-red` carry the agent's diagnosis: the failing checks and what each points at, the pull requests merged since the branch was green, the one it suspects, and whether to rerun, revert or fix forward. It recommends a rerun by hand when no recent merge touched the red code: the forge's rerun acts only on a pull request, so the pack never reruns the default branch. A rerun of those jobs completes checks at the commit the items wait on, and wakes them. A fix that lands as a new commit names another commit, so the items wait for the backstop.
+A red base branch asks nobody. Nothing merges, the run's summary and a notice labelled `kind=base-red` carry the agent's diagnosis: the failing checks and what each points at, the pull requests merged since the branch was green, the one it suspects, and whether to rerun, revert or fix forward. It recommends a rerun by hand when no recent merge touched the red code: the forge's rerun acts only on a pull request, so the pack never reruns the default branch. A red base branch leaves no wait: every pull request it holds back would wait on the same commit, and the engine starts nothing for an event that meets waits on more than one item. The items wait for the backstop, which reads them after a rerun or a fix alike.
 
 Everything else a pull request can wait for has no forge event the pack binds. The backstop covers it: every 30 minutes `archon-merge-pick` starts a merge run on each item the stage has, except one whose ask is open, one waiting on a check that is not yet overdue, one with a merge run already queued or running, and one whose newest merge run failed. That is how these get read:
 
@@ -289,7 +291,7 @@ Everything else a pull request can wait for has no forge event the pack binds. T
 - the forge finishing its computation of whether the pull request merges;
 - a new review verdict, which is a comment and not a forge review;
 - a validation recorded under `ci: none`;
-- a default branch fixed by a new commit;
+- a red base branch, fixed by a new commit or a rerun;
 - a hand-off or a check event that was lost.
 
 The backstop reads no pull request and runs no agent. Each run it starts does.
@@ -312,25 +314,24 @@ An unclear pull request ends its run with outcome `asked` and one [ask](/referen
 
 - **`merge`** approves the pull request at the head that was asked about. The stage runs again and merges it if the gate still holds there, or ends waiting for its checks.
 - **`return`** sends the pull request back. The run ends `returned`, which starts the issue's next build round, with your answer's words as what to change: they are written into the issue body as a dated "Current scope" section, and the round reads them as the contract.
-- **`park`** stops work on the item. Nothing starts by itself, and the pull request stays open, until the build queue readies the item again or you start the merge stage on it by hand: `archon trigger fire --config <merge-queue file> --item issue-<number>`. That run judges the pull request like any other.
+- **`park`** stops work on the item. Nothing starts by itself, and the pull request stays open, until the build queue readies the item again or you start the merge stage on it by hand: `archon trigger fire --binding <merge-queue file> --item issue-<number>`. That run judges the pull request like any other.
 
 To ask for something else, choose the nearest option and say it in the text. Text alone, naming no option, starts nothing: the stage never reads an answer's words to guess what was meant, and the command says that nothing was started. A withdrawn ask starts nothing either. In both cases the item stays as asked until the build queue readies it again.
 
 ### The stage's bindings
 
-Every start of the merge stage shares the resource `merge` with a capacity of 1 and `overlap: queue`. A run judges the default branch and merges against it, so a second run beside it would merge against a base it has not judged; pull requests therefore merge one at a time, in the order their starts arrived. A run never changes its checkout, so every binding runs in the launch checkout.
+Every start of the merge stage shares the resource `merge` with a capacity of 1 and `overlap: queue`. A run judges the base branch and merges against it, so a second run beside it would merge against a base it has not judged; pull requests therefore merge one at a time, in the order their starts arrived. A run never changes its checkout, so every binding runs in the launch checkout.
 
 | Binding | Starts a merge run when |
 | --- | --- |
 | `merge-after-build` | a build round ends `ready` |
 | `merge-after-checks` | a check completes at the head a `checks` wait names |
-| `merge-after-base-checks` | a check completes at the default-branch commit a `base-checks` wait names |
 | `merge-after-answer` | the stage's ask is answered with `merge`, `return` or `park` |
-| `merge-queue` | fired for one item: by the backstop, or by hand with `archon trigger fire --config <file> --item issue-<number>` |
+| `merge-queue` | fired for one item: by the backstop, or by hand with `archon trigger fire --binding <file> --item issue-<number>` |
 
 `merge-pick` schedules the backstop every 30 minutes, with `overlap: skip`. `build-after-merge-return`, `discoveries-after-merge` and `intake-after-merge` are the bindings on the stage's outcome described above.
 
-The two check bindings are event bindings for the GitHub source plugin, so they need a server with a webhook subscribed to check runs and commit statuses, as intake's bindings do. Without them the stage still merges: a waiting item's wait goes overdue after an hour and the next backstop pass starts it.
+The check binding is an event binding for the GitHub source plugin, so it needs a server with a webhook subscribed to check runs and commit statuses, as intake's bindings do. Without it the stage still merges: a waiting item's wait goes overdue after an hour and the next backstop pass starts it.
 
 ## Discoveries
 

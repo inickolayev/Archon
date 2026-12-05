@@ -5,9 +5,11 @@ import { describe, it, expect } from 'bun:test';
 import { isAgentNode, isExecNode, workflowDefinitionSchema, type DagNode } from '../schemas';
 import { parseWorkflow as parseWorkflowWithProviders, type ParseResult } from '../loader';
 import { resolveWorkflow } from '../graph-plan';
-import { itemAsksJsonSchema } from '../schemas/item-ask';
+import { findPreparedStrictSchemaIssues } from '@archon/provider-contract';
+import { itemAsksJsonSchema, parseItemAsks, storedItemAskSchema } from '../schemas/item-ask';
 import { itemWaitsJsonSchema } from '../schemas/item-wait';
 import { validateWorkflowResultContract } from './contracts';
+import { validateStructuredOutput } from '../structured-output';
 
 // Bootstrap provider registry (needed by isRegisteredProvider checks at load time)
 clearRegistry();
@@ -482,6 +484,42 @@ nodes:${node}
     expect(Object.keys(authoredFormat?.properties ?? {})).toEqual(['summary']);
   });
 
+  it('takes an ask with a null recommendation, and its schema stays strict-mode ready', () => {
+    const ask = {
+      question: 'Which way?',
+      context: 'Nothing settles it.',
+      options: [
+        { id: 'drop', does: 'Drops it.', cost: 'The work is lost.' },
+        { id: 'reshape', does: 'Plans it again.', cost: 'A round.' },
+      ],
+      recommendation: null,
+      artifacts: [],
+    };
+    expect(parseItemAsks([ask])).toEqual({ asks: [ask] });
+    expect(parseItemAsks([{ ...ask, recommendation: { option: 'keep', why: 'x' } }])).toEqual({
+      problem: "[0].recommendation.option names 'keep', which is not one of the ask's options",
+    });
+    expect(findPreparedStrictSchemaIssues(itemAsksJsonSchema())).toEqual([]);
+  });
+
+  it('opens an ask that recommends no option with no recommendation and the reason beside it', () => {
+    const ask = {
+      question: 'Which way?',
+      context: 'Nothing settles it.',
+      options: [
+        { id: 'drop', does: 'Drops it.', cost: 'The work is lost.' },
+        { id: 'reshape', does: 'Plans it again.', cost: 'A round.' },
+      ],
+      recommendation: { option: null, why: 'Only you can weigh the deadline.' },
+      artifacts: [],
+    };
+    // Stored with `recommendation: null`, so a binary that reads a recommendation as always
+    // naming an option still reads the ask, and the reason in its own key.
+    const opened = { ...ask, recommendation: null, no_recommendation: ask.recommendation.why };
+    expect(parseItemAsks([ask])).toEqual({ asks: [opened] });
+    expect(storedItemAskSchema.safeParse(opened).success).toBe(true);
+  });
+
   it('refuses a property the author declared under the asks name', () => {
     const { workflow, error } = parseAsks(
       'returns: { node: decide, asks: asks }',
@@ -545,6 +583,144 @@ nodes:${node}
   });
 });
 
+describe('display: is no part of the result contract', () => {
+  it('passes a definition whose display names an outcome it cannot take, as dispatch checks it', () => {
+    const { workflow, error } = parseWorkflow(
+      `
+name: decides
+description: decides
+returns: { node: decide, outcome: outcome }
+nodes:
+  - id: decide
+    bash: echo '{"outcome":"go"}'
+    output_format:
+      type: object
+      properties: { outcome: { type: string, enum: [go, stop] } }
+      required: [outcome]
+`,
+      'decides.yaml'
+    );
+    expect(error).toBeNull();
+    if (workflow === null) throw new Error('Expected the workflow to load');
+    // Built by hand, past the loader that drops stale words: words never refuse a run.
+    const stale = resolveWorkflow({
+      ...workflow,
+      display: {
+        label: 'Decides',
+        outcomes: { gone: { label: 'Gone' } },
+        phases: [
+          {
+            label: 'P',
+            cards: [{ title: 'A', text: 'a', icon: 'send', kind: 'script', covers: ['nope'] }],
+          },
+        ],
+      },
+    });
+    expect(validateWorkflowResultContract(stale)).toBeNull();
+  });
+});
+
+describe('workflow result contract: returns.options', () => {
+  it('loads labelled options; the label stays out of the schema the model writes to', () => {
+    const { workflow, error } = parse(`{ node: decide, asks: asks, options: [
+      { id: send-back, label: sent back, does: The builder continues., cost: A round. },
+      { id: take-as-is, does: The change goes on as it is., cost: Nothing more is built. }
+    ] }`);
+    expect(error).toBeNull();
+    if (workflow === null) throw new Error('Expected the workflow to load');
+    const declared = workflow.result?.options ?? [];
+    expect(declared[0]?.label).toBe('sent back');
+    const resolved = resolveWorkflow(workflow);
+    expect(validateWorkflowResultContract(resolved)).toBeNull();
+    expect(itemAsksJsonSchema(declared)).toEqual(
+      itemAsksJsonSchema(declared.map(({ label: _label, ...option }) => option))
+    );
+  });
+
+  const OPTIONS = `[
+      { id: send-back, does: The builder continues., cost: A round. },
+      { id: take-as-is, does: The change goes on as it is., cost: Nothing more is built. }
+    ]`;
+  const parse = (returns: string): ParseResult =>
+    parseWorkflow(
+      `
+name: declares-options
+description: every ask offers the same options
+returns: ${returns}
+nodes:
+  - id: decide
+    prompt: decide
+    output_format:
+      type: object
+      properties:
+        summary: { type: string }
+`,
+      'declares-options.yaml'
+    );
+  const ask = {
+    question: 'Which way?',
+    context: 'Nothing settles it.',
+    recommendation: { option: 'take-as-is', why: 'It is done.' },
+    artifacts: [],
+  };
+
+  it('gives the agent a schema with no options and a recommendation limited to the declared ids', () => {
+    const { workflow, error } = parse(`{ node: decide, asks: asks, options: ${OPTIONS} }`);
+    expect(error).toBeNull();
+    if (workflow === null) throw new Error('Expected the workflow to load');
+    const declared = workflow.result?.options ?? [];
+    expect(declared.map(option => option.id)).toEqual(['send-back', 'take-as-is']);
+    const resolved = resolveWorkflow(workflow);
+    expect(validateWorkflowResultContract(resolved)).toBeNull();
+    const schema = resolved.nodes.find(node => node.id === 'decide')?.output_format;
+    if (schema === undefined) throw new Error('Expected an output_format');
+    expect(findPreparedStrictSchemaIssues(itemAsksJsonSchema(declared))).toEqual([]);
+
+    const check = (asks: unknown[]) => validateStructuredOutput({ summary: 's', asks }, schema);
+    const errors = (asks: unknown[]) => {
+      const result = check(asks);
+      return result.valid ? [] : result.errors;
+    };
+    expect(check([ask])).toEqual({ valid: true });
+    expect(check([{ ...ask, recommendation: null }])).toEqual({ valid: true });
+    // Both refusals name the declared ids, so a retry can correct the output. Options the
+    // writer added are refused whether the recommendation is valid or null.
+    const namesDeclaredIds = expect.stringMatching(/^\/asks\/0.*send-back.*take-as-is/);
+    expect(errors([{ ...ask, recommendation: { option: 'drop', why: 'x' } }])).toContainEqual(
+      namesDeclaredIds
+    );
+    for (const recommendation of [ask.recommendation, null])
+      expect(errors([{ ...ask, recommendation, options: declared }])).toEqual([namesDeclaredIds]);
+
+    // At run end each ask gets the declared options, with does and cost from the YAML.
+    expect(parseItemAsks([ask], declared)).toEqual({
+      asks: [{ ...ask, options: declared }],
+    });
+  });
+
+  it.each([
+    ['without asks', `{ node: decide, options: ${OPTIONS} }`],
+    ['with one option', '{ node: decide, asks: asks, options: [{ id: land, does: d, cost: c }] }'],
+    [
+      'with an id twice',
+      '{ node: decide, asks: asks, options: [{ id: land, does: d, cost: c }, { id: land, does: d, cost: c }] }',
+    ],
+    [
+      'with the reserved other',
+      '{ node: decide, asks: asks, options: [{ id: land, does: d, cost: c }, { id: other, does: d, cost: c }] }',
+    ],
+    [
+      'with an option missing its cost',
+      '{ node: decide, asks: asks, options: [{ id: land, does: d }, { id: drop, does: d, cost: c }] }',
+    ],
+  ])('refuses options %s', (_case, returns) => {
+    // The same workflow loads with a valid set (the test above), so the options are why.
+    const { workflow, error } = parse(returns);
+    expect(workflow).toBeNull();
+    expect(error).not.toBeNull();
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Declared contract schemas compile at load time (#2453)
 // ---------------------------------------------------------------------------
@@ -574,10 +750,11 @@ nodes:
     if (workflow === null) throw new Error('Expected the workflow to load');
     const resolved = resolveWorkflow(workflow);
     const node = resolved.nodes.find(candidate => candidate.id === 'host');
-    expect(node?.output_format?.properties).toEqual({
+    if (node === undefined) throw new Error('Expected the host node');
+    expect(node.output_format?.properties).toEqual({
       summary: { type: 'string' },
       asks: itemAsksJsonSchema(),
-      waits: itemWaitsJsonSchema(),
+      waits: itemWaitsJsonSchema(node),
     });
     expect(node?.output_format?.required).toEqual(['asks', 'waits']);
     expect(validateWorkflowResultContract(resolved)).toBeNull();
@@ -590,6 +767,83 @@ nodes:
     expect(parse('returns: { node: host, asks: next, waits: next }').error?.error).toContain(
       "returns.waits: 'next' names the same property as returns.asks"
     );
+  });
+});
+
+describe('workflow result contract: returns.ends, observes and returns.summary', () => {
+  const parse = (
+    declaration: string,
+    properties = `stage: { type: string, enum: [approve, replan, landed] }
+        why: { type: string }`,
+    required = 'stage'
+  ): ParseResult =>
+    parseWorkflow(
+      `
+name: deliver
+description: delivers a change
+${declaration}
+nodes:
+  - id: result
+    prompt: report
+    output_format:
+      type: object
+      properties:
+        ${properties}
+      required: [${required}]
+`,
+      'deliver.yaml'
+    );
+
+  it('loads finishing outcomes of an enum and a declared string summary', () => {
+    const { workflow, error } = parse(
+      'returns: { node: result, outcome: stage, ends: [landed], summary: why }'
+    );
+    expect(error).toBeNull();
+    expect(workflow?.result).toEqual({ outcome: 'stage', ends: ['landed'], summary: 'why' });
+  });
+
+  it('loads observes: true on a workflow', () => {
+    const { workflow, error } = parse('observes: true\nreturns: { node: result, outcome: stage }');
+    expect(error).toBeNull();
+    expect(workflow?.observes).toBe(true);
+  });
+
+  it('refuses returns.final, naming both declarations that replace it', () => {
+    const message = parse('returns: { node: result, outcome: stage, final: [landed] }').error
+      ?.error;
+    expect(message).toContain('returns.final was removed');
+    expect(message).toContain('returns.ends');
+    expect(message).toContain('observes: true');
+  });
+
+  it('refuses an observing workflow that ends its item', () => {
+    expect(
+      parse('observes: true\nreturns: { node: result, outcome: stage, ends: [landed] }').error
+        ?.error
+    ).toContain('both observes: true and returns.ends');
+  });
+
+  it('takes the boolean form by its outcome names', () => {
+    const { error } = parse(
+      'returns: { node: result, outcome: green, ends: [succeeded] }',
+      'green: { type: boolean }',
+      'green'
+    );
+    expect(error).toBeNull();
+  });
+
+  it.each([
+    ['a value the outcome cannot take', 'outcome: stage, ends: [merged]', "names 'merged'"],
+    ['a value named twice', 'outcome: stage, ends: [landed, landed]', "'landed' twice"],
+    ['ends without an outcome', 'ends: [landed]', 'needs returns.outcome'],
+    ['an undeclared summary', 'outcome: stage, summary: reason', "returns.summary: 'reason'"],
+    [
+      'a summary that is not a string',
+      'outcome: stage, summary: stage',
+      "returns.summary: 'stage'",
+    ],
+  ])('refuses %s', (_, declaration, message) => {
+    expect(parse(`returns: { node: result, ${declaration} }`).error?.error).toContain(message);
   });
 });
 
@@ -639,6 +893,35 @@ nodes:
     expect(error?.errorType).toBe('validation_error');
     expect(error?.error).toContain("Node 'plan' declares an output_format that cannot be compiled");
     expect(error?.error).toContain('missing');
+  });
+
+  it('compiles a schema whose YAML differs only where JSON cannot tell, rejecting the broken one', () => {
+    // JSON text writes `.inf` as `null`, so a cache keyed on it would hand node b the
+    // validator node a compiled and skip b's own error.
+    const { workflow, error } = parseWorkflow(
+      `
+name: non-finite-contracts
+description: two schemas JSON text would read as one
+nodes:
+  - id: a
+    bash: echo 1
+    output_format:
+      type: object
+      properties:
+        n: { type: number, maximum: .inf }
+  - id: b
+    depends_on: [a]
+    bash: echo 1
+    output_format:
+      type: object
+      properties:
+        n: { type: number, maximum: null }
+`,
+      'non-finite-contracts.yaml'
+    );
+
+    expect(workflow).toBeNull();
+    expect(error?.error).toContain("Node 'b' declares an output_format that cannot be compiled");
   });
 
   it('does not compile the inert output_format on a loop_group itself', () => {

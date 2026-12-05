@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { expect, test } from 'bun:test';
+import { summarizeChecks } from './operations';
 import { matchesForgeOperationResponse } from './response-match';
 
 const metadata = {
@@ -128,6 +129,40 @@ test('an applied review answers the request only when it echoes its commit, key 
   expect(answer({ comments: placed.slice(0, 1) })).toBe(false);
 });
 
+test('a checks observation answers a revision request only at that revision', () => {
+  const ref = { repo: { host: 'forge.example', path: 'team/repo' }, number: 7 };
+  const request = (revision?: string) => ({
+    operationId: 'checks',
+    op: 'checks.state' as const,
+    ref,
+    ...(revision === undefined ? {} : { revision }),
+  });
+  const observation = (revision: string) => ({
+    operationId: 'checks',
+    ok: true as const,
+    result: {
+      op: 'checks.state' as const,
+      value: {
+        ref,
+        revision,
+        units: [],
+        summary: summarizeChecks([]),
+        required: null,
+      },
+    },
+  });
+  const matches = (requested: string | undefined, answered: string) =>
+    matchesForgeOperationResponse(
+      request(requested),
+      observation(answered),
+      metadata,
+      'forge.example'
+    );
+  expect(matches('pinned', 'pinned')).toBe(true);
+  expect(matches('pinned', 'head')).toBe(false);
+  expect(matches(undefined, 'head')).toBe(true);
+});
+
 test('a stored attachment answers the request only when its digest, size and type are those of the bytes sent', () => {
   const repo = { host: 'forge.example', path: 'team/repo' };
   const bytes = Buffer.from('image bytes');
@@ -169,4 +204,51 @@ test('a stored attachment answers the request only when its digest, size and typ
   expect(answer({ digest: 'f'.repeat(64) })).toBe(false);
   expect(answer({ bytes: bytes.byteLength + 1 })).toBe(false);
   expect(answer({ contentType: 'image/gif' })).toBe(false);
+});
+
+test('a merge refusal answers only for the requested pull request, with a merge time only when observed merged', () => {
+  const repo = { host: 'forge.example', path: 'team/repo' };
+  const request = {
+    operationId: 'merge',
+    op: 'pr.merge' as const,
+    ref: { repo, number: 51 },
+    method: 'squash' as const,
+    conditions: { head: 'head' },
+  };
+  const refusal = (number: number, state: 'merged' | 'closed' = 'merged') => ({
+    operationId: 'merge',
+    ok: false as const,
+    error: { kind: 'conflict' as const, message: 'already merged' },
+    mutation: {
+      op: 'pr.merge' as const,
+      target: request.ref,
+      outcome: 'refused' as const,
+      merge: {
+        method: 'squash' as const,
+        conditions: request.conditions,
+        merged_at: '2026-11-20T09:30:00Z',
+      },
+      observed: {
+        repo,
+        number,
+        schemaVersion: 1 as const,
+        url: `https://forge.example/team/repo/pull/${String(number)}`,
+        head: 'feat',
+        base: 'dev',
+        is_draft: false,
+        state,
+        head_repo: repo,
+        head_revision: 'head',
+        base_revision: 'base',
+        maintainer_can_modify: null,
+      },
+    },
+  });
+  expect(matchesForgeOperationResponse(request, refusal(51), metadata, 'forge.example')).toBe(true);
+  expect(matchesForgeOperationResponse(request, refusal(52), metadata, 'forge.example')).toBe(
+    false
+  );
+  expect(
+    matchesForgeOperationResponse(request, refusal(51, 'closed'), metadata, 'forge.example')
+  ).toBe(false);
 });
