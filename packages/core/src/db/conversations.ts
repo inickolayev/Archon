@@ -6,7 +6,7 @@ import type { UpdateConversationInput } from '../schemas/conversation';
  */
 import { lockConversationOwnership } from './conversation-ownership';
 import { listConversationDetachBlockers } from './workflows';
-import { pool, getDialect, getDatabase } from './connection';
+import { pool, getDialect, getDatabase, getDatabaseType } from './connection';
 import { visibilityWhere, type ConversationVisibility } from './conversation-visibility';
 import type { Codebase, Conversation } from '../types';
 import { ConversationNotFoundError } from '../types';
