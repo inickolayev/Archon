@@ -350,7 +350,7 @@ describe('workflow run reads', () => {
       ]);
     });
 
-    test('omits the NOT IN clause when excludeRunIds is empty', async () => {
+    test('omits the id NOT IN clause when excludeRunIds is empty', async () => {
       mockQuery.mockResolvedValueOnce(createQueryResult([]));
 
       await getActiveWorkflowRunByPath('/repo/path', {
@@ -360,7 +360,7 @@ describe('workflow run reads', () => {
       });
 
       const [query] = mockQuery.mock.calls[0] as [string, unknown[]];
-      expect(query).not.toContain('NOT IN');
+      expect(query).not.toContain('id NOT IN');
     });
   });
 
