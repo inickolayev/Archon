@@ -5,6 +5,7 @@
  * they gained would have to be added to each of those mocks.
  */
 import type { IsolationEnvironmentRow } from '@archon/isolation';
+import { ISOLATION_ENV_ID_METADATA_KEY } from '@archon/workflows/schemas/run-metadata';
 import { getDialect, pool } from '../db/connection';
 import * as isolationEnvDb from '../db/isolation-environments';
 
@@ -76,4 +77,19 @@ export async function renameEnvBranch(
     [branch, workflowId, envId]
   );
   if (result.rowCount !== 1) throw new Error(`Environment ${envId} is no longer active`);
+}
+
+/** The newest run that worked in `env`, whatever its status: who to name as its previous owner. */
+export async function findLastRunOnEnv(
+  env: Pick<IsolationEnvironmentRow, 'id' | 'codebase_id' | 'working_path'>
+): Promise<{ id: string; status: string } | null> {
+  const result = await pool.query<{ id: string; status: string }>(
+    `SELECT id, status FROM remote_agent_workflow_runs
+     WHERE codebase_id = $1
+       AND (working_path = $2 OR ${getDialect().jsonText('metadata', ISOLATION_ENV_ID_METADATA_KEY)} = $3)
+     ORDER BY started_at DESC
+     LIMIT 1`,
+    [env.codebase_id, env.working_path, env.id]
+  );
+  return result.rows[0] ?? null;
 }

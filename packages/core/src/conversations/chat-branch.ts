@@ -204,11 +204,12 @@ async function attachBranch(
     const refusal = await checkBranchOwner(holder, conversation.id);
     if (refusal !== null) return refuse(refusal);
     const previous = await takeOverEnv(holder, conversation);
+    await prepareChatWorktree(holder.working_path, holder.branch_name, codebase.default_cwd);
     return bound(
       { ...conversation, isolation_env_id: holder.id, cwd: holder.working_path },
       holder.branch_name,
       holder.working_path,
-      `Чат забрал ветку у ${previous}`
+      `Чат забрал у ${previous} ветку`
     );
   }
   return createBranchEnv(conversation, codebase, request);
