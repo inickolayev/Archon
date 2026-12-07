@@ -1,0 +1,115 @@
+/**
+ * ChessWin (chesswin-factory#47): a child chat's turn has ended — its parent hears of it.
+ *
+ * Called by the dispatch once a turn of a chat is over (`api-message-dispatch.ts`), and at
+ * server start for a turn the restart cut off and did not continue (`chat-turn-recovery.ts`).
+ * The notice (`child-turn-notice.ts`) is saved in the parent's history as a queued message and
+ * dispatched exactly as a person's message is: a free parent starts a turn with it, a parent
+ * answering takes it at its next step (#46). Only the direct parent is told; the parent's own
+ * turn, when it ends, tells its parent in the same way.
+ *
+ * The brake: past `maxUnattendedWakes()` machine wakes in a row, the notice is still saved —
+ * it waits in the queue for the person's next message — but wakes nobody, and the chat says
+ * so once.
+ */
+import type { RunActor } from '@archon/core';
+import { conversationParentId } from '@archon/core/conversations/chat-parent';
+import {
+  CHILD_TURN_SOURCE,
+  childTurnNotice,
+  maxUnattendedWakes,
+  readChildTurn,
+  unattendedWakes,
+  wakesHeldNotice,
+  type ChildTurnOutcome,
+} from '@archon/core/conversations/child-turn-notice';
+import * as conversationDb from '@archon/core/db/conversations';
+import * as messageDb from '@archon/core/db/messages';
+import { queuedDeliveryMetadata } from '@archon/core/utils/chat-turns';
+import { getLog } from '../server-log';
+
+/** How much of a history is read: the child's last turn, the parent's run of machine wakes. */
+const HISTORY_LIMIT = 200;
+
+export interface ChildTurnEnd {
+  /** The child's platform id, as the dispatch and the chat tools name it. */
+  conversationId: string;
+  /** The lock manager's id of the turn, when known: where its messages begin. */
+  turnId?: string;
+  outcome: ChildTurnOutcome;
+  /** Who the child's turn ran for; the parent's turn runs for the parent's owner first. */
+  actor: RunActor;
+}
+
+/** The dispatch a notice wakes the parent through: the queued road of a person's message. */
+export type ParentDispatch = (
+  conversationId: string,
+  message: string,
+  extra: { actor: RunActor },
+  files: undefined,
+  queue: { conversationDbId: string }
+) => Promise<unknown>;
+
+export type NotifyResult = 'notified' | 'held' | 'none';
+
+async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<NotifyResult> {
+  const child = await conversationDb.findConversationByPlatformId(end.conversationId);
+  if (child === null) return 'none';
+  const parentId = await conversationParentId(child.id);
+  if (parentId === null) return 'none';
+  const parent = await conversationDb.getConversationById(parentId);
+  if (parent === null || parent.deleted_at !== null) return 'none';
+
+  const turn = readChildTurn(await messageDb.listMessages(child.id, HISTORY_LIMIT), end.turnId);
+  const text = childTurnNotice({
+    conversationId: child.platform_conversation_id,
+    title: child.title,
+    outcome: end.outcome,
+    turn,
+  });
+
+  const limit = maxUnattendedWakes();
+  const woken = unattendedWakes(await messageDb.listMessages(parent.id, HISTORY_LIMIT));
+  await messageDb.addMessage(
+    parent.id,
+    'user',
+    text,
+    queuedDeliveryMetadata({
+      source: CHILD_TURN_SOURCE,
+      childConversationId: child.platform_conversation_id,
+      outcome: end.outcome,
+    })
+  );
+  if (woken >= limit) {
+    if (woken === limit) await messageDb.addMessage(parent.id, 'assistant', wakesHeldNotice(limit));
+    getLog().info({ parentId: parent.id, childId: child.id, woken }, 'chat_delegation.wake_held');
+    return 'held';
+  }
+
+  const actor: RunActor =
+    parent.user_id !== null ? { kind: 'user', userId: parent.user_id } : end.actor;
+  await dispatch(parent.platform_conversation_id, text, { actor }, undefined, {
+    conversationDbId: parent.id,
+  });
+  getLog().info(
+    { parentId: parent.id, childId: child.id, outcome: end.outcome },
+    'chat_delegation.parent_notified'
+  );
+  return 'notified';
+}
+
+/** Tell the parent, if the chat has one. Never throws: the child's turn is already over. */
+export async function notifyParentOfTurn(
+  end: ChildTurnEnd,
+  dispatch: ParentDispatch
+): Promise<NotifyResult> {
+  try {
+    return await notify(end, dispatch);
+  } catch (error) {
+    getLog().error(
+      { err: error, conversationId: end.conversationId },
+      'chat_delegation.notify_failed'
+    );
+    return 'none';
+  }
+}

@@ -35,6 +35,7 @@ import {
   openApiRouteRegistrar,
 } from './api-route-kit';
 import { toApiMessage } from './api-serializers';
+import { sentByChatMetadata } from '../chat-delegation/sent-by-chat';
 import {
   cancelConversationBodySchema,
   cancelConversationResponseSchema,
@@ -489,8 +490,11 @@ async function persistUserMessage(
     savedFiles.length > 0
       ? { files: savedFiles.map(f => ({ name: f.name, mimeType: f.mimeType, size: f.size })) }
       : undefined;
+  // ChessWin (chesswin-factory#47): a message another chat sent says so.
+  const source = sentByChatMetadata(c.req.raw);
+  const extra = source === undefined ? files : { ...files, ...source };
   // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
-  const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(files) : files;
+  const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(extra) : extra;
   try {
     return await messageDb.addMessage(conv.id, 'user', message, meta, userId);
   } catch (e: unknown) {

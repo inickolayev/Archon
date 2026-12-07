@@ -1,0 +1,208 @@
+// @archon-test-isolated
+/**
+ * ChessWin (chesswin-factory#47): when a child chat's turn ends, its parent — and only its
+ * parent — is told, and the notice wakes it the way a person's message does; machines cannot
+ * keep two chats waking each other forever. A real in-memory SQLite stands behind core's store.
+ */
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { setLogLevel } from '@archon/paths';
+
+setLogLevel('silent');
+
+const { SqliteAdapter, sqliteDialect } = await import('@archon/core/db/adapters/sqlite');
+const db = new SqliteAdapter(':memory:');
+afterAll(() => db.close());
+const realConnection = { ...(await import('@archon/core/db/connection')) };
+mock.module('@archon/core/db/connection', () => ({
+  ...realConnection,
+  pool: db,
+  getDialect: () => sqliteDialect,
+  getDatabaseType: () => 'sqlite',
+}));
+
+const { setConversationParent } = await import('@archon/core/conversations/chat-parent');
+const { addMessage, listMessages } = await import('@archon/core/db/messages');
+const { readDelivery } = await import('@archon/core/utils/chat-turns');
+const { notifyParentOfTurn } = await import('./notify-parent');
+
+interface Woken {
+  conversationId: string;
+  message: string;
+  actor: unknown;
+  queue: { conversationDbId: string };
+}
+const woken: Woken[] = [];
+const dispatch = async (
+  conversationId: string,
+  message: string,
+  extra: { actor: unknown },
+  _files: undefined,
+  queue: { conversationDbId: string }
+): Promise<void> => {
+  woken.push({ conversationId, message, actor: extra.actor, queue });
+};
+
+const person = { kind: 'user' as const, userId: 'user-1' };
+
+async function chat(id: string, title: string, parent?: string): Promise<void> {
+  await db.query(
+    `INSERT INTO remote_agent_conversations (id, platform_type, platform_conversation_id, title, user_id)
+     VALUES ($1, 'web', $2, $3, 'user-1')`,
+    [id, `web-${id}`, title]
+  );
+  if (parent !== undefined) await setConversationParent(id, parent);
+}
+
+function meta(raw: unknown): Record<string, unknown> {
+  return (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
+}
+
+async function userMessages(id: string) {
+  return (await listMessages(id)).filter(m => m.role === 'user');
+}
+
+beforeEach(async () => {
+  woken.length = 0;
+  await db.query('DELETE FROM remote_agent_messages', []);
+  await db.query('DELETE FROM remote_agent_conversations', []);
+  await db.query('DELETE FROM remote_agent_users', []);
+  await db.query(
+    `INSERT INTO remote_agent_users (id, display_name, role) VALUES ('user-1', 'Igor', 'admin')`,
+    []
+  );
+  await chat('coordinator', 'Координатор');
+  await chat('developer', 'Разработчик', 'coordinator');
+  await chat('helper', 'Помощник', 'developer');
+});
+
+afterEach(() => {
+  delete process.env.CHAT_MAX_UNATTENDED_WAKES;
+});
+
+describe('Родитель свободен / Родитель отвечает', () => {
+  test('the parent gets exactly one notice, through the queue a person’s message takes', async () => {
+    await addMessage('developer', 'user', 'на какой ты ветке?', {
+      delivery: { state: 'delivered', turnId: 't-1' },
+    });
+    await addMessage('developer', 'assistant', 'Я на ветке feat/x.');
+    await addMessage('developer', 'assistant', 'Ветка «feat/x»: в origin abc1234.');
+
+    const result = await notifyParentOfTurn(
+      { conversationId: 'web-developer', turnId: 't-1', outcome: 'answered', actor: person },
+      dispatch
+    );
+
+    expect(result).toBe('notified');
+    const [notice, ...rest] = await userMessages('coordinator');
+    expect(rest).toEqual([]);
+    expect(notice?.user_id).toBeNull();
+    expect(meta(notice?.metadata)).toMatchObject({
+      source: 'child-turn',
+      childConversationId: 'web-developer',
+      outcome: 'answered',
+    });
+    // Queued: a free parent starts a turn with it, a parent answering takes it at its next
+    // step — the same road as a message a person sends while the chat answers (#46).
+    expect(readDelivery(notice?.metadata)).toEqual({ state: 'queued' });
+    expect(notice?.content).toContain('Я на ветке feat/x.');
+    expect(notice?.content).toContain('Ветка «feat/x»: в origin abc1234.');
+    expect(woken).toEqual([
+      {
+        conversationId: 'web-coordinator',
+        message: notice?.content ?? '',
+        actor: person,
+        queue: { conversationDbId: 'coordinator' },
+      },
+    ]);
+  });
+
+  test('a stopped turn says so', async () => {
+    await notifyParentOfTurn(
+      { conversationId: 'web-developer', outcome: 'stopped', actor: person },
+      dispatch
+    );
+    const [notice] = await userMessages('coordinator');
+    expect(notice?.content).toContain('outcome="stopped"');
+  });
+});
+
+describe('Только на уровень вверх', () => {
+  test('the helper’s turn tells the developer only; the developer’s tells the coordinator', async () => {
+    await notifyParentOfTurn(
+      { conversationId: 'web-helper', outcome: 'answered', actor: person },
+      dispatch
+    );
+    expect(woken.map(w => w.conversationId)).toEqual(['web-developer']);
+    expect(await userMessages('coordinator')).toEqual([]);
+
+    await notifyParentOfTurn(
+      { conversationId: 'web-developer', outcome: 'answered', actor: person },
+      dispatch
+    );
+    expect(woken.map(w => w.conversationId)).toEqual(['web-developer', 'web-coordinator']);
+  });
+
+  test('a chat nobody created tells nobody', async () => {
+    expect(
+      await notifyParentOfTurn(
+        { conversationId: 'web-coordinator', outcome: 'answered', actor: person },
+        dispatch
+      )
+    ).toBe('none');
+    expect(woken).toEqual([]);
+  });
+});
+
+describe('no endless waking', () => {
+  test('a coordinator and a developer answering each other stop at the limit', async () => {
+    process.env.CHAT_MAX_UNATTENDED_WAKES = '3';
+    await addMessage('coordinator', 'user', 'веди разработчика'); // the person, once
+    // Ping-pong: every coordinator turn writes to the developer again, every developer turn
+    // ends with a notice. Run it until nothing wakes anyone, or give up.
+    let rounds = 0;
+    for (; rounds < 50; rounds += 1) {
+      const before = woken.length;
+      await addMessage('developer', 'user', 'ещё шаг', { source: 'chat' });
+      await addMessage('developer', 'assistant', `шаг ${rounds} сделан`);
+      const result = await notifyParentOfTurn(
+        { conversationId: 'web-developer', outcome: 'answered', actor: person },
+        dispatch
+      );
+      if (result !== 'notified' || woken.length === before) break;
+      await addMessage('coordinator', 'assistant', 'дальше');
+    }
+    expect(woken.length).toBe(3);
+    expect(rounds).toBe(3);
+
+    // Nothing is lost: the held notice waits in the queue for the person's next message.
+    const notices = await userMessages('coordinator');
+    const held = notices.at(-1);
+    expect(meta(held?.metadata)).toMatchObject({ source: 'child-turn' });
+    expect(readDelivery(held?.metadata)).toEqual({ state: 'queued' });
+    const said = (await listMessages('coordinator')).filter(
+      m => m.role === 'assistant' && m.content.includes('без сообщения человека')
+    );
+    expect(said.length).toBe(1);
+  });
+
+  test('a word from the person lets the chat be woken again', async () => {
+    process.env.CHAT_MAX_UNATTENDED_WAKES = '1';
+    const end = { conversationId: 'web-developer', outcome: 'answered' as const, actor: person };
+    expect(await notifyParentOfTurn(end, dispatch)).toBe('notified');
+    expect(await notifyParentOfTurn(end, dispatch)).toBe('held');
+    await addMessage('coordinator', 'user', 'продолжай');
+    expect(await notifyParentOfTurn(end, dispatch)).toBe('notified');
+  });
+});
+
+test('never throws: a failure to notify is logged, the child’s turn is already over', async () => {
+  const failing = async (): Promise<void> => {
+    throw new Error('lock manager gone');
+  };
+  expect(
+    await notifyParentOfTurn(
+      { conversationId: 'web-developer', outcome: 'answered', actor: person },
+      failing
+    )
+  ).toBe('none');
+});

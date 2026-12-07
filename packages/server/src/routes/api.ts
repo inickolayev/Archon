@@ -34,7 +34,12 @@ import {
 } from '../services/project-forge';
 import type { ItemTracker } from '@archon/adapters/item-tracker/item-tracker';
 import type { WebPushDestination } from '../services/web-push';
-import { createOrchestratorDispatch, type TelegramAdapterSource } from './api-message-dispatch';
+import {
+  createOrchestratorDispatch,
+  type ChatDelegationHost,
+  type TelegramAdapterSource,
+} from './api-message-dispatch';
+import { createChatOperations } from '../chat-delegation/operations';
 import {
   hasRejectedApiToken,
   requireWebUser,
@@ -92,6 +97,11 @@ export interface ApiRoutes {
    * Never throws.
    */
   warmPackDiscovery: () => Promise<void>;
+  /**
+   * ChessWin (chesswin-factory#47): what a chat's turn drives other chats with — the same
+   * routes, called in process for the turn's person. The start's recovery dispatch uses it too.
+   */
+  chatDelegation: ChatDelegationHost;
 }
 
 export function registerApiRoutes(
@@ -116,10 +126,12 @@ export function registerApiRoutes(
   getTelegramAdapter?: TelegramAdapterSource
 ): ApiRoutes {
   const operations = createSqlWorkflowOperations();
+  const chatDelegation: ChatDelegationHost = { operations: createChatOperations(app) };
   const dispatchToOrchestrator = createOrchestratorDispatch(
     webAdapter,
     lockManager,
-    getTelegramAdapter
+    getTelegramAdapter,
+    chatDelegation
   );
 
   app.openAPIRegistry.register('DagNodeSseEvent', dagNodeSseEventSchema);
@@ -268,6 +280,7 @@ export function registerApiRoutes(
   registerMcpRoute(app);
   registerHealthRoutes(app, { lockManager, activePlatforms, attention, commit });
   return {
+    chatDelegation,
     warmPackDiscovery: async () => {
       let codebases: Awaited<ReturnType<typeof codebaseDb.listCodebases>>;
       try {

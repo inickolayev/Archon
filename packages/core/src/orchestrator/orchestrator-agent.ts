@@ -21,7 +21,7 @@ import type {
   Codebase,
   CommandResult,
 } from '../types';
-import type { SendQueryOptions } from '@archon/providers/types';
+import type { NativeTool, SendQueryOptions } from '@archon/providers/types';
 import * as db from '../db/conversations';
 import * as codebaseDb from '../db/codebases';
 import * as sessionDb from '../db/sessions';
@@ -50,6 +50,7 @@ import type { ResolvedWorkflow, WorkflowWithSource } from '@archon/workflows/sch
 import { loadConfig } from '../config/config-loader';
 import { reportUnpushedWorkInSource } from './post-message-reminder';
 import { ensureChatBranch, finishChatBranchTurn } from '../conversations/chat-branch-turn';
+import { chatDelegationTools } from '../conversations/chat-delegation-turn';
 import { getLog } from './agent-log';
 import {
   type ChatTurn,
@@ -347,13 +348,18 @@ export async function handleMessage(
 
     // 5. Send to AI provider
     const aiClient = getAgentProvider(providerKey);
+    // ChessWin (chesswin-factory#47): a chat drives other chats with the factory MCP's tools.
+    const chatTools = caps.nativeTools
+      ? await chatDelegationTools({ conversation, actor, operations: context.chatOperations })
+      : [];
     const { gateResolution, pendingLaunch } = attachNativeTools(
       platform,
       conversation,
       actor,
       workflowsWithSource,
       caps,
-      requestOptions
+      requestOptions,
+      chatTools
     );
 
     const turn = await runChatTurn(
@@ -871,7 +877,8 @@ function attachNativeTools(
   actor: HandleMessageContext['actor'],
   workflowsWithSource: readonly WorkflowWithSource[],
   caps: ChatTurnRequest['caps'],
-  requestOptions: SendQueryOptions
+  requestOptions: SendQueryOptions,
+  chatTools: readonly NativeTool[] = []
 ): {
   gateResolution: { resolved: ResolvedGate | null };
   pendingLaunch: { launch: ChatLaunch | null };
@@ -934,7 +941,7 @@ function attachNativeTools(
         })
       );
     }
-    requestOptions.nativeTools = tools;
+    requestOptions.nativeTools = [...tools, ...chatTools];
   }
   return { gateResolution, pendingLaunch };
 }

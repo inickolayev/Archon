@@ -14,7 +14,7 @@ import { getAuth, isWebAuthEnabled, isConversationOwnershipEnforced } from '../a
 import { webAuthHeaderName } from '../auth/config';
 import { apiError, getLog } from './api-route-kit';
 
-interface WebUserContext {
+export interface WebUserContext {
   userId: User['id'];
   role: User['role'];
   /** True when the request authenticated with a personal access token rather than a session or proxy header. */
@@ -67,6 +67,16 @@ async function verifyTokenIdentity(c: Context): Promise<TokenIdentity> {
     getLog().error({ err: err as Error, path: c.req.path }, 'web.api_token_resolve_failed');
     return { kind: 'unavailable' };
   }
+}
+
+/**
+ * ChessWin (chesswin-factory#47): a request the server makes to itself, in process, for the
+ * person of a chat turn (`chat-delegation/acting-api-call.ts`). The identity is bound to the
+ * Request object, which no request from the network can be, and no token is ever made. It
+ * resolves as a token does, so the routes give it exactly what that person's token would get.
+ */
+export function actAsUserInProcess(request: Request, context: WebUserContext): void {
+  tokenIdentityByRequest.set(request, Promise.resolve({ kind: 'valid', context }));
 }
 
 /**

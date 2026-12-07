@@ -18,8 +18,10 @@ import {
   type RecoveryDeps,
 } from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from './adapters/web';
+import { notifyParentOfTurn, type ChildTurnEnd } from './chat-delegation/notify-parent';
 import {
   createOrchestratorDispatch,
+  type ChatDelegationHost,
   type OrchestratorDispatch,
 } from './routes/api-message-dispatch';
 import { getLog } from './server-log';
@@ -33,6 +35,8 @@ export interface ChatTurnRecoveryHost {
   dispatch: Dispatch;
   /** Read when used: Telegram may start after the listener. */
   getTelegramAdapter: () => Pick<IPlatformAdapter, 'sendMessage'> | null;
+  /** ChessWin (chesswin-factory#47): a turn the restart ended for good is told to its parent. */
+  interrupted?: (end: ChildTurnEnd) => Promise<unknown>;
 }
 
 function actorOf(conversation: ConversationRef): {
@@ -87,6 +91,14 @@ export function chatTurnRecoveryDeps(host: ChatTurnRecoveryHost): RecoveryDeps {
         continuation: { recordMessageId: turn.messageId, turnId: turn.record.id },
       });
     },
+    interrupted: async turn => {
+      await host.interrupted?.({
+        conversationId: turn.platformConversationId,
+        turnId: turn.record.id,
+        outcome: 'interrupted',
+        actor: actorOf(turn).actor,
+      });
+    },
     drain: async conversation => {
       await host.dispatch(
         conversation.platformConversationId,
@@ -115,10 +127,20 @@ export async function recoverChatTurnsAtStart(host: ChatTurnRecoveryHost): Promi
 export function startChatTurnRecovery(
   webAdapter: WebAdapter,
   lockManager: ConversationLockManager,
-  getTelegramAdapter: () => IPlatformAdapter | null
+  getTelegramAdapter: () => IPlatformAdapter | null,
+  delegation?: ChatDelegationHost
 ): Promise<void> {
-  return recoverChatTurnsAtStart({
-    dispatch: createOrchestratorDispatch(webAdapter, lockManager, getTelegramAdapter),
+  const dispatch = createOrchestratorDispatch(
+    webAdapter,
+    lockManager,
     getTelegramAdapter,
+    delegation
+  );
+  return recoverChatTurnsAtStart({
+    dispatch,
+    getTelegramAdapter,
+    ...(delegation !== undefined
+      ? { interrupted: (end: ChildTurnEnd) => notifyParentOfTurn(end, dispatch) }
+      : {}),
   });
 }

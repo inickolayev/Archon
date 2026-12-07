@@ -61,6 +61,8 @@ export interface RecoveryDeps {
   drain(conversation: store.ConversationRef): Promise<void>;
   /** Say something in the chat, where the history keeps it. */
   notice(conversation: store.ConversationRef, text: string): Promise<void>;
+  /** ChessWin (chesswin-factory#47): a turn marked interrupted is over — its parent chat hears. */
+  interrupted?(turn: store.RunningTurn): Promise<void>;
   now?: () => number;
   maxAgeMs?: number;
 }
@@ -91,6 +93,7 @@ async function settleCutTurn(
   const from = record.state === 'continued' ? 'continued' : 'running';
   if (await store.markTurnInterrupted(messageId, record.id, from)) {
     await deps.notice(turn, TURN_INTERRUPTED_NOTICE);
+    await deps.interrupted?.(turn);
     return 'interrupted';
   }
   return 'gone';

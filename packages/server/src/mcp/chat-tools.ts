@@ -1,19 +1,18 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import {
+  CHAT_MESSAGE_FETCH_LIMIT,
+  CHAT_SEND_DEFAULT_WAIT_SECONDS,
+  CHAT_TOOL_SPECS,
+  type ChatToolInput,
+  type ChatToolName,
+} from '@archon/core/conversations/chat-delegation';
 import type { ApiCall } from './api-client';
-import { turnFieldsOf, turnModelInput } from './chat-turn-tools';
+import { chatTurnToolHandlers, turnFieldsOf } from './chat-turn-tools';
 import { apiFailure, asArray, asRecord, jsonResult, pick, respond } from './tool-kit';
 
-const DEFAULT_WAIT_SECONDS = 120;
-/**
- * The whole wait happens inside one HTTP response that writes nothing until it ends
- * (JSON mode), and Bun.serve closes a connection idle for `idleTimeout` seconds —
- * 255 at most (server index.ts). Staying under it keeps the tool from losing the
- * connection mid-wait; a longer turn answers `running` and is read with get_messages.
- */
-const MAX_WAIT_SECONDS = 240;
 const POLL_INTERVAL_MS = 1500;
-const MESSAGE_FETCH_LIMIT = 500;
 
 export interface ChatToolDeps {
   /** Replaceable so tests need not wait in real time. */
@@ -21,11 +20,34 @@ export interface ChatToolDeps {
   now?: () => number;
 }
 
+/**
+ * ChessWin (chesswin-factory#47): who calls. Over the factory MCP nobody — the token's owner
+ * is the caller; for an agent's chat tools, the chat whose turn calls them.
+ */
+export interface ChatToolScope {
+  caller?: { conversationDbId: string };
+}
+
+/** One handler per chat tool of the registry (`@archon/core/conversations/chat-delegation`). */
+export type ChatToolHandlers = {
+  readonly [N in ChatToolName]: (input: ChatToolInput<N>) => Promise<CallToolResult>;
+};
+
+/** The conversation tools, without the turn tools (`chat-turn-tools.ts`). */
+type ConversationToolName = Exclude<
+  ChatToolName,
+  'get_conversation_state' | 'stop_turn' | 'unqueue_message'
+>;
+
 const conversationFields = [
+  'id',
   'platform_conversation_id',
   'title',
   'codebase_id',
   'platform_type',
+  'user_id',
+  // ChessWin (chesswin-factory#47): the chat that created it, when a chat did.
+  'parent_conversation_id',
   'last_activity_at',
   'updated_at',
 ] as const;
@@ -40,6 +62,11 @@ export function messagesAfter(rows: readonly unknown[], afterId: string | undefi
   if (afterId === undefined) return [...rows];
   const index = rows.findIndex(row => asRecord(row).id === afterId);
   return index === -1 ? [...rows] : rows.slice(index + 1);
+}
+
+/** A tool error the caller reads as the refusal, with no API call behind it. */
+function refusal(status: number, error: string): CallToolResult {
+  return apiFailure({ status, ok: false, data: { error } });
 }
 
 /**
@@ -65,66 +92,84 @@ async function isTurnRunning(call: ApiCall, conversationId: string): Promise<boo
   return holding.some(entry => asRecord(entry).conversationId === conversationId);
 }
 
-export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatToolDeps = {}): void {
+function conversationToolHandlers(
+  call: ApiCall,
+  deps: ChatToolDeps,
+  scope: ChatToolScope
+): { readonly [N in ConversationToolName]: ChatToolHandlers[N] } {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
   const now = deps.now ?? Date.now;
 
-  server.registerTool(
-    'list_projects',
-    {
-      description: 'List the projects (codebases) registered in the factory.',
-      inputSchema: {},
-    },
-    async () =>
+  const send: ChatToolHandlers['send_message'] = async input => {
+    const { conversationId, message, waitSeconds, tier, effort } = input;
+    const path = `/api/conversations/${encodeURIComponent(conversationId)}`;
+    const before = await call('GET', `${path}/messages`, { query: { limit: 1 } });
+    if (!before.ok) return apiFailure(before);
+    const lastSeen = asRecord(asArray(before.data).at(-1)).id;
+    const baseline = typeof lastSeen === 'string' ? lastSeen : undefined;
+
+    const sent = await call('POST', `${path}/message`, {
+      body: {
+        message,
+        ...(tier !== undefined ? { tier } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+      },
+    });
+    if (!sent.ok) return apiFailure(sent);
+    // ChessWin (chesswin-factory#46): the message's id, where it is, and the turn, if known.
+    const receipt = pick(sent.data, ['messageId', 'delivery', 'turnId']);
+
+    const deadline = now() + (waitSeconds ?? CHAT_SEND_DEFAULT_WAIT_SECONDS.mcp) * 1000;
+    for (;;) {
+      const running = await isTurnRunning(call, conversationId);
+      if (running === false) break;
+      if (now() >= deadline) return jsonResult({ status: 'running', conversationId, ...receipt });
+      await sleep(POLL_INTERVAL_MS);
+    }
+
+    const after = await call('GET', `${path}/messages`, {
+      query: { limit: CHAT_MESSAGE_FETCH_LIMIT },
+    });
+    if (!after.ok) return apiFailure(after);
+    const reply = messagesAfter(asArray(after.data), baseline)
+      .filter(row => asRecord(row).role === 'assistant')
+      .map(toMessage);
+    return jsonResult({ status: 'done', conversationId, ...receipt, reply });
+  };
+
+  return {
+    list_projects: async () =>
       respond(await call('GET', '/api/codebases'), data =>
         asArray(data).map(row => pick(row, ['id', 'name', 'default_cwd', 'repository_url']))
-      )
-  );
+      ),
 
-  server.registerTool(
-    'list_conversations',
-    {
-      description: 'List conversations, newest activity first.',
-      inputSchema: {
-        mine: z.boolean().optional().describe('Only conversations owned by the token owner'),
-        codebaseId: z.string().optional().describe('Only conversations of this project'),
-        limit: z.number().int().min(1).max(200).optional().describe('Default 20'),
-      },
-    },
-    async ({ mine, codebaseId, limit }) =>
-      respond(
+    list_conversations: async ({ mine, codebaseId, children, limit }) => {
+      // ChessWin (chesswin-factory#47): a chat's own children; from outside there is no chat.
+      if (children === true && scope.caller === undefined) {
+        return refusal(400, 'children — только из чата: у разговора снаружи нет родителя');
+      }
+      const parentId = children === true ? scope.caller?.conversationDbId : undefined;
+      return respond(
         await call('GET', '/api/conversations', {
-          query: { mine: mine === undefined ? undefined : String(mine), codebaseId },
+          query: { mine: mine === undefined ? undefined : String(mine), codebaseId, parentId },
         }),
         data =>
           asArray(data)
             .slice(0, limit ?? 20)
             .map(row => pick(row, conversationFields))
-      )
-  );
-
-  server.registerTool(
-    'create_conversation',
-    {
-      description:
-        'Create an empty conversation, optionally bound to a project. Use send_message to talk in it. ' +
-        // ChessWin: the chat's working branch (chesswin-factory#45).
-        'With branch (needs codebaseId), the chat works in its own worktree on that branch: ' +
-        'an existing one continues from its head in origin, a new one is cut from fromBranch ' +
-        "or the project's base. The answer names the branch, the worktree and the head.",
-      inputSchema: {
-        codebaseId: z.string().optional(),
-        title: z.string().min(1).optional(),
-        branch: z.string().min(1).optional(),
-        fromBranch: z.string().min(1).optional(),
-      },
+      );
     },
-    async ({ codebaseId, title, branch, fromBranch }) => {
+
+    create_conversation: async input => {
+      const { codebaseId, title, branch, fromBranch, message, tier, effort } = input;
       const created = await call('POST', '/api/conversations', {
         body: {
           ...(codebaseId === undefined ? {} : { codebaseId }),
           ...(branch === undefined ? {} : { branch }),
           ...(fromBranch === undefined ? {} : { fromBranch }),
+          ...(message === undefined ? {} : { message }),
+          ...(tier === undefined ? {} : { tier }),
+          ...(effort === undefined ? {} : { effort }),
         },
       });
       if (!created.ok) return apiFailure(created);
@@ -133,97 +178,79 @@ export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatTo
         const renamed = await call(
           'PATCH',
           `/api/conversations/${encodeURIComponent(conversationId)}`,
-          {
-            body: { title },
-          }
+          { body: { title } }
         );
         if (!renamed.ok) return apiFailure(renamed);
       }
       return jsonResult(
-        pick(created.data, ['conversationId', 'id', 'branch', 'workingPath', 'head'])
+        pick(created.data, [
+          'conversationId',
+          'id',
+          'branch',
+          'workingPath',
+          'head',
+          // ChessWin (chesswin-factory#46): the first message's receipt.
+          'messageId',
+          'delivery',
+          'turnId',
+        ])
       );
-    }
-  );
-
-  server.registerTool(
-    'send_message',
-    {
-      description:
-        'Send a message to a conversation and wait for the assistant to finish its turn. ' +
-        'Returns the new assistant messages, or {status:"running"} when the wait limit passes ' +
-        'first; then read the answer later with get_messages.',
-      inputSchema: {
-        conversationId: z.string().min(1),
-        message: z.string().min(1),
-        waitSeconds: z
-          .number()
-          .int()
-          .min(0)
-          .max(MAX_WAIT_SECONDS)
-          .optional()
-          .describe(`Default ${DEFAULT_WAIT_SECONDS}, maximum ${MAX_WAIT_SECONDS}`),
-        // ChessWin (chesswin-factory#46).
-        ...turnModelInput,
-      },
     },
-    async ({ conversationId, message, waitSeconds, tier, effort }) => {
-      const path = `/api/conversations/${encodeURIComponent(conversationId)}`;
-      const before = await call('GET', `${path}/messages`, { query: { limit: 1 } });
-      if (!before.ok) return apiFailure(before);
-      const lastSeen = asRecord(asArray(before.data).at(-1)).id;
-      const baseline = typeof lastSeen === 'string' ? lastSeen : undefined;
 
-      const sent = await call('POST', `${path}/message`, {
-        body: {
-          message,
-          ...(tier !== undefined ? { tier } : {}),
-          ...(effort !== undefined ? { effort } : {}),
-        },
-      });
-      if (!sent.ok) return apiFailure(sent);
-      // ChessWin (chesswin-factory#46): the message's id, where it is, and the turn, if known.
-      const receipt = pick(sent.data, ['messageId', 'delivery', 'turnId']);
+    send_message: send,
 
-      const deadline = now() + (waitSeconds ?? DEFAULT_WAIT_SECONDS) * 1000;
-      for (;;) {
-        const running = await isTurnRunning(call, conversationId);
-        if (running === false) break;
-        if (now() >= deadline) return jsonResult({ status: 'running', conversationId, ...receipt });
-        await sleep(POLL_INTERVAL_MS);
-      }
-
-      const after = await call('GET', `${path}/messages`, {
-        query: { limit: MESSAGE_FETCH_LIMIT },
-      });
-      if (!after.ok) return apiFailure(after);
-      const reply = messagesAfter(asArray(after.data), baseline)
-        .filter(row => asRecord(row).role === 'assistant')
-        .map(toMessage);
-      return jsonResult({ status: 'done', conversationId, ...receipt, reply });
-    }
-  );
-
-  server.registerTool(
-    'get_messages',
-    {
-      description: 'Read a conversation’s messages, oldest first.',
-      inputSchema: {
-        conversationId: z.string().min(1),
-        limit: z.number().int().min(1).max(MESSAGE_FETCH_LIMIT).optional().describe('Default 20'),
-        after: z.string().optional().describe('Only messages after this message id'),
-      },
-    },
-    async ({ conversationId, limit, after }) => {
+    get_messages: async ({ conversationId, limit, after }) => {
       const result = await call(
         'GET',
         `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
-        { query: { limit: after === undefined ? (limit ?? 20) : MESSAGE_FETCH_LIMIT } }
+        { query: { limit: after === undefined ? (limit ?? 20) : CHAT_MESSAGE_FETCH_LIMIT } }
       );
       return respond(result, data =>
         messagesAfter(asArray(data), after)
           .slice(0, limit ?? 20)
           .map(toMessage)
       );
-    }
-  );
+    },
+  };
+}
+
+/** Every chat tool's handler over `call`: what the factory MCP and a chat's agent both run. */
+export function chatToolHandlers(
+  call: ApiCall,
+  deps: ChatToolDeps = {},
+  scope: ChatToolScope = {}
+): ChatToolHandlers {
+  return { ...conversationToolHandlers(call, deps, scope), ...chatTurnToolHandlers(call) };
+}
+
+/** Register the named tools of the registry with their handlers. */
+export function registerFromRegistry(
+  server: McpServer,
+  handlers: Partial<ChatToolHandlers>,
+  names: readonly ChatToolName[]
+): void {
+  for (const name of names) {
+    const spec = CHAT_TOOL_SPECS[name];
+    const handler = handlers[name] as
+      | ((input: Record<string, unknown>) => Promise<CallToolResult>)
+      | undefined;
+    if (handler === undefined) throw new Error(`chat tool ${name} has no handler`);
+    server.registerTool(
+      name,
+      { description: spec.description, inputSchema: spec.input as z.ZodRawShape },
+      handler
+    );
+  }
+}
+
+const CONVERSATION_TOOLS: readonly ConversationToolName[] = [
+  'list_projects',
+  'list_conversations',
+  'create_conversation',
+  'send_message',
+  'get_messages',
+];
+
+export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatToolDeps = {}): void {
+  registerFromRegistry(server, chatToolHandlers(call, deps), CONVERSATION_TOOLS);
 }

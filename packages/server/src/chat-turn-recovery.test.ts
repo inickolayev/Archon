@@ -110,6 +110,30 @@ describe('recoverChatTurnsAtStart', () => {
     expect(telegramSent).toEqual([]);
   });
 
+  test('ChessWin #47: a turn the restart cut off for good tells the parent chat, once', async () => {
+    const a = await addMessage('conv-tg', 'user', 'task A', {
+      delivery: { state: 'delivered', turnId: 'turn-a' },
+    });
+    // Last alive a day ago: too old to continue, marked interrupted.
+    await store.startTurnRecord(a.id, 'turn-a', Date.now() - 24 * 60 * 60_000);
+    const told: unknown[] = [];
+    await recoverChatTurnsAtStart({
+      dispatch,
+      getTelegramAdapter: () => null,
+      interrupted: async end => {
+        told.push(end);
+      },
+    });
+    expect(told).toEqual([
+      {
+        conversationId: '42:1',
+        turnId: 'turn-a',
+        outcome: 'interrupted',
+        actor: { kind: 'user', userId: 'user-7' },
+      },
+    ]);
+  });
+
   test('never throws: a failing dispatch is logged and the server starts', async () => {
     await addMessage('conv-web', 'user', 'B', store.queuedDeliveryMetadata());
     await recoverChatTurnsAtStart({
