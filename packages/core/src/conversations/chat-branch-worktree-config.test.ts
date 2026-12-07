@@ -11,11 +11,9 @@ import { mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { setLogLevel } from '@archon/paths';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { prepareChatWorktree } from './chat-branch-secrets';
 
-setLogLevel('silent');
 const execFileAsync = promisify(execFile);
 
 const IDENTITY = {
