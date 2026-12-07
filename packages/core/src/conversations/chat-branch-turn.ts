@@ -3,3 +3,4 @@
  * the one seam `orchestrator-agent.ts` imports, so its tests mock exactly this.
  */
 export { ensureChatBranch } from './chat-branch';
+export { finishChatBranchTurn } from './chat-branch-push';

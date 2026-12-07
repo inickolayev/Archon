@@ -568,8 +568,10 @@ mock.module('../operations/workflow-adoption', () => ({
 
 // The chat's working branch makes real worktrees; here every chat stays where it is.
 export const mockEnsureChatBranch = mock(async (conversation: Conversation) => conversation);
+export const mockFinishChatBranchTurn = mock(async (): Promise<void> => undefined);
 mock.module('../conversations/chat-branch-turn', () => ({
   ensureChatBranch: mockEnsureChatBranch,
+  finishChatBranchTurn: mockFinishChatBranchTurn,
 }));
 
 mock.module('../orchestrator/prompt-builder', () => ({

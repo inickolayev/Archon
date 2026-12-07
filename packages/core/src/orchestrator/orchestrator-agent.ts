@@ -49,7 +49,7 @@ import { ensureArchonWorkspacesPath } from '@archon/paths';
 import type { ResolvedWorkflow, WorkflowWithSource } from '@archon/workflows/schemas/workflow';
 import { loadConfig } from '../config/config-loader';
 import { reportUnpushedWorkInSource } from './post-message-reminder';
-import { ensureChatBranch } from '../conversations/chat-branch-turn';
+import { ensureChatBranch, finishChatBranchTurn } from '../conversations/chat-branch-turn';
 import { getLog } from './agent-log';
 import {
   type ChatTurn,
@@ -123,6 +123,8 @@ export async function handleMessage(
   // who has already seen the misunderstanding should not have to wait for the
   // model to start before the stop button means anything.
   const stopHandle = beginTurn(conversationId);
+  // ChessWin: the chat whose working branch is pushed when this turn ends, however it ends.
+  let branchTurn: Conversation | undefined;
   try {
     getLog().debug({ conversationId, userId }, 'orchestrator_message_received');
 
@@ -259,6 +261,7 @@ export async function handleMessage(
     );
     // ChessWin: a chat of a git project works on its own branch (chesswin-factory#45).
     conversation = await ensureChatBranch(conversation, codebases);
+    branchTurn = conversation;
     const cwd = await resolveChatCwd(conversation, codebases);
 
     // 4. Update activity and get/create session
@@ -371,6 +374,9 @@ export async function handleMessage(
       getLog().error({ err: toError(sendError), conversationId }, 'error_notification_failed');
     }
   } finally {
+    // ChessWin (chesswin-factory#45): after a failed or stopped turn too — that is when
+    // uncommitted work is most at risk. Never throws.
+    if (branchTurn !== undefined) await finishChatBranchTurn(platform, conversationId, branchTurn);
     // Released before the lock is, so the next message — including one already
     // queued behind this turn — begins a turn of its own with a fresh signal.
     stopHandle.release();

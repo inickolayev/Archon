@@ -68,7 +68,10 @@ export const PROJECT_CONFIG = `worktree:
     - shared
 `;
 
-export const PROJECT_GITIGNORE = '.worktrees/\n.env\nconf/local.json\nshared\n*.log\n';
+// The copied and secret files are deliberately not ignored here: the chat worktree's own
+// exclusions keep them out, which is what these tests prove. A linked path must be ignored
+// for `linkFiles` to link it at all.
+export const PROJECT_GITIGNORE = '.worktrees/\nshared\n*.log\n';
 
 export interface ProjectPaths {
   /** Everything the test owns; removed after it. */
