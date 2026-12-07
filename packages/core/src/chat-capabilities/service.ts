@@ -57,6 +57,12 @@ const CAPABILITY_TTL_MS = 5 * 60_000;
 /** A guard over the provider's own initialize deadline, so a probe can never hang a request. */
 const PROBE_DEADLINE_MS = 3 * 60_000;
 
+/**
+ * How long a `/word` message waits for its session to be read before it goes to the model as
+ * plain text, as it did before the engine knew skills. The read goes on and fills the cache.
+ */
+const LOOKUP_DEADLINE_MS = 3_000;
+
 const cache = new CapabilityCache<ChatSessionCapabilities>(CAPABILITY_TTL_MS);
 
 export function clearChatCapabilityCache(): void {
@@ -113,7 +119,8 @@ export function rememberTurnCapabilities(
 /**
  * The session command `message` invokes, when its first word names one: a skill or command
  * of the chat's session, never an engine command (those are routed before) and never a path.
- * A session that cannot be read means no command: the message stays a plain turn.
+ * A session that cannot be read, or not within LOOKUP_DEADLINE_MS, means no command: the
+ * message stays a plain turn.
  */
 export async function findSessionCommand(
   message: string,
@@ -122,7 +129,20 @@ export async function findSessionCommand(
   const name = sessionCommandName(message);
   if (name === undefined || isEngineCommand(name)) return undefined;
   try {
-    const view = await describeTarget(target);
+    const reading = describeTarget(target);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>(resolve => {
+      timer = setTimeout(resolve, LOOKUP_DEADLINE_MS, undefined);
+    });
+    // The read outlives the deadline and fills the cache; its failure is logged once there.
+    reading.catch(() => undefined);
+    const view = await Promise.race([reading, late]).finally(() => {
+      clearTimeout(timer);
+    });
+    if (view === undefined) {
+      getLog().info({ cwd: target.cwd, name }, 'chat_capabilities.lookup_deadline');
+      return undefined;
+    }
     return view.commands.find(command => command.source !== 'engine' && command.name === name);
   } catch (error) {
     getLog().warn(

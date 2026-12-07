@@ -17,16 +17,23 @@ export function capabilityKey(target: {
   return JSON.stringify([target.provider, target.userId ?? null, target.cwd]);
 }
 
+/** How long a failed read is answered from memory: a broken MCP server fails fast. */
+export const FAILURE_TTL_MS = 30_000;
+
 export class CapabilityCache<T> {
   private readonly entries = new Map<string, Cached<T>>();
   private readonly loading = new Map<string, Promise<Cached<T>>>();
+  private readonly failures = new Map<string, { error: unknown; at: number }>();
 
   constructor(
     private readonly ttlMs: number,
     private readonly now: () => number = Date.now
   ) {}
 
-  /** The entry for `key`, loaded when absent, stale or `refresh`; one load per key at a time. */
+  /**
+   * The entry for `key`, loaded when absent, stale or `refresh`; one load per key at a time.
+   * A failed load is remembered for FAILURE_TTL_MS and answered with the same error.
+   */
   get(key: string, load: () => Promise<T>, refresh = false): Promise<Cached<T>> {
     const inFlight = this.loading.get(key);
     if (inFlight !== undefined) return inFlight;
@@ -34,11 +41,20 @@ export class CapabilityCache<T> {
     if (!refresh && entry !== undefined && this.now() - entry.checkedAt <= this.ttlMs) {
       return Promise.resolve(entry);
     }
+    const failed = this.failures.get(key);
+    if (failed !== undefined && this.now() - failed.at < FAILURE_TTL_MS) {
+      return Promise.reject(failed.error);
+    }
     const started = load()
       .then(value => {
         const fresh = { value, checkedAt: this.now() };
         this.entries.set(key, fresh);
+        this.failures.delete(key);
         return fresh;
+      })
+      .catch((error: unknown) => {
+        this.failures.set(key, { error, at: this.now() });
+        throw error;
       })
       .finally(() => {
         this.loading.delete(key);
@@ -49,10 +65,12 @@ export class CapabilityCache<T> {
 
   put(key: string, value: T): void {
     this.entries.set(key, { value, checkedAt: this.now() });
+    this.failures.delete(key);
   }
 
   clear(): void {
     this.entries.clear();
     this.loading.clear();
+    this.failures.clear();
   }
 }

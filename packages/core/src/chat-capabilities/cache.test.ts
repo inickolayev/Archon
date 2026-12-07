@@ -60,11 +60,20 @@ describe('CapabilityCache', () => {
     expect(values.map(v => v.value)).toEqual([7, 7, 7]);
   });
 
-  test('a failed initialization is not cached', async () => {
-    const cache = new CapabilityCache<number>(60_000, () => 0);
-    await expect(
-      cache.get('k', () => Promise.reject(new Error('cli did not start')))
-    ).rejects.toThrow('cli did not start');
+  test('a failed initialization is remembered for 30 s, then asked again', async () => {
+    let now = 0;
+    const cache = new CapabilityCache<number>(60_000, () => now);
+    let calls = 0;
+    const failing = (): Promise<number> => {
+      calls += 1;
+      return Promise.reject(new Error('mcp server did not start'));
+    };
+    await expect(cache.get('k', failing)).rejects.toThrow('mcp server did not start');
+    now = 29_000;
+    // A broken MCP server must not cost every `/word` message a new CLI start.
+    await expect(cache.get('k', failing)).rejects.toThrow('mcp server did not start');
+    expect(calls).toBe(1);
+    now = 30_001;
     const source = counter();
     expect((await cache.get('k', source.load)).value).toBe(1);
   });

@@ -118,6 +118,26 @@ describe('a slash message in chat', () => {
     expect(mockDescribeSession).not.toHaveBeenCalled();
   });
 
+  test('a session that does not answer in time leaves the message a plain turn', async () => {
+    mockDescribeSession.mockImplementationOnce(
+      () => new Promise<ChatSessionCapabilities>(() => {})
+    );
+    const started = Date.now();
+    await handleMessage(makePlatform(), 'conv-1', '/prepare-task 12', { actor: operator });
+    // The probe may take a minute; the message waits a few seconds at most.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(sentPrompt()).toContain('## User Message\n\n/prepare-task 12');
+  }, 10_000);
+
+  test('a session that failed is not asked again for the next slash message', async () => {
+    mockDescribeSession.mockImplementation(() => Promise.reject(new Error('mcp: spawn ENOENT')));
+    await handleMessage(makePlatform(), 'conv-1', '/prepare-task 12', { actor: operator });
+    await handleMessage(makePlatform(), 'conv-1', '/prepare-task 13', { actor: operator });
+    expect(mockDescribeSession).toHaveBeenCalledTimes(1);
+    expect(mockSendQuery).toHaveBeenCalledTimes(2);
+    mockDescribeSession.mockImplementation(() => Promise.resolve(session));
+  });
+
   test('/skill lists the chat’s skills with their source, without a turn', async () => {
     const platform = makePlatform();
     await handleMessage(platform, 'conv-1', '/skill', { actor: operator });
