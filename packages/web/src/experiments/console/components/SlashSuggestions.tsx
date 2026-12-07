@@ -110,6 +110,8 @@ export function useSlashSuggestions(
       case 'Enter':
       case 'Tab':
         if (e.shiftKey || chosen === undefined) return false;
+        // A command typed in full is sent by Enter; there is nothing left to complete.
+        if (e.key === 'Enter' && chosen.name === query) return false;
         pick(chosen);
         break;
       case 'Escape':

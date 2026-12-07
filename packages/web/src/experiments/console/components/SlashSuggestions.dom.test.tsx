@@ -132,6 +132,26 @@ test('arrows move the choice and Enter puts the command in the box without sendi
   expect(root.textContent).toContain('/prepare-task <issue>');
 });
 
+test('Enter on a command typed in full sends it', async () => {
+  const root = await mountComposer();
+  await type(root, '/help');
+  expect(selected(root)).toBe('/help');
+  await press(root, 'Enter');
+  expect(sent).toEqual(['/help']);
+});
+
+test('Enter on a full name with another command highlighted picks that one', async () => {
+  const root = await mountComposer();
+  // `/pre` lists prepare-task then present; the highlight is moved off the first.
+  await type(root, '/prepare-task');
+  expect(selected(root)).toBe('/prepare-task');
+  await type(root, '/pre');
+  await press(root, 'ArrowDown');
+  await press(root, 'Enter');
+  expect(box(root).value).toBe('/present ');
+  expect(sent).toEqual([]);
+});
+
 test('Tab picks like Enter', async () => {
   const root = await mountComposer();
   await type(root, '/sk');
