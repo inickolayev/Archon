@@ -32,9 +32,11 @@
 import { buildProviderSubprocessEnv } from '@archon/provider-contract';
 import type {
   CredentialStatus,
+  DescribeSessionRequest,
   ProviderCredentialInput,
   ProviderCredentialKey,
   ProviderDiagnostics,
+  SessionCapabilities,
 } from '@archon/provider-contract';
 import {
   query,
@@ -76,6 +78,7 @@ import { applyNodeConfig } from './node-config';
 import { requireMcpConnections } from '../mcp/readiness';
 import { streamClaudeMessages, type ToolResultEntry } from './stream';
 import { holdTurnEndWhileSubtasksRun, OpenSubtasks } from './structured-output-hold';
+import { describeClaudeSession, observeSessionCapabilities } from './describe-session';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -677,6 +680,40 @@ export class ClaudeProvider implements IAgentProvider {
   }
 
   /**
+   * ChessWin (chesswin-factory#48): the commands, skills and MCP servers a chat turn in
+   * `request.cwd` would see, built from the same options a turn gets, without a model call.
+   */
+  async describeSession(request: DescribeSessionRequest): Promise<SessionCapabilities> {
+    const controller = new AbortController();
+    const onAbort = (): void => {
+      controller.abort();
+    };
+    request.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const built = buildQueryOptions(
+        request.cwd,
+        undefined,
+        {
+          assistantConfig: request.assistantConfig,
+          env: request.env,
+          protectedEnvKeys: request.protectedEnvKeys,
+          userCredentialEnvKeys: request.userCredentialEnvKeys,
+        },
+        { controller, stderrLines: [], toolResultQueue: [], openSubtasks: new OpenSubtasks() }
+      );
+      // Without a node config the builder yields no warnings; drain it for its result.
+      let step = await built.next();
+      while (step.done !== true) step = await built.next();
+      return await describeClaudeSession(step.value.options, controller, {
+        query,
+        timeoutMs: getFirstEventTimeoutMs(),
+      });
+    } finally {
+      request.signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
    * Send a query to Claude and stream responses. One call is one SDK query: a failure
    * ends in a `result` carrying a typed `failure`, and the engine decides whether to
    * try again. Observed completion ends in `settled`. Cancellation throws; lost observation does not settle.
@@ -747,10 +784,14 @@ export class ClaudeProvider implements IAgentProvider {
         yield* awaitMcpReadiness(rawEvents, mcpNames, controller, firstEventTimeoutMs, diagnostics);
       }
       input.admit();
+      const onSessionCapabilities = requestOptions?.onSessionCapabilities;
+      const observed = onSessionCapabilities
+        ? observeSessionCapabilities(rawEvents, rawEvents, onSessionCapabilities)
+        : rawEvents;
       const events = withFirstMessageTimeout(
         pluginScope
-          ? withPluginScopeCheck(rawEvents, pluginScope, requestOptions?.nodeConfig?.nodeId)
-          : rawEvents,
+          ? withPluginScopeCheck(observed, pluginScope, requestOptions?.nodeConfig?.nodeId)
+          : observed,
         controller,
         firstEventTimeoutMs,
         diagnostics

@@ -159,11 +159,13 @@ export function getAgentProvider(id: string, pollMs = DEFAULT_POLL_MS): IAgentPr
   const resolveCredentialModel = provider.resolveCredentialModel?.bind(provider);
   const diagnose = provider.diagnose?.bind(provider);
   const listModels = provider.listModels?.bind(provider);
+  const describeSession = provider.describeSession?.bind(provider);
   const adapter = {
     checkCredential: request => provider.checkCredential(request),
     ...(resolveCredentialModel ? { resolveCredentialModel } : {}),
     ...(diagnose ? { diagnose } : {}),
     ...(listModels ? { listModels } : {}),
+    ...(describeSession ? { describeSession } : {}),
     getType: () => provider.getType(),
     getCapabilities: () => provider.getCapabilities(),
     sendQuery: (prompt, cwd, resumeSessionId, options) =>

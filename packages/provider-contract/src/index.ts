@@ -154,6 +154,14 @@ export {
 
 export { buildProviderSubprocessEnv } from './agent-provider';
 
+export type {
+  DescribeSessionRequest,
+  SessionCapabilities,
+  SessionCommand,
+  SessionMcpServer,
+  SessionMcpServerStatus,
+} from './session-capabilities';
+
 export { mcpServerMap, type McpServerMap } from './mcp-config';
 
 export {
