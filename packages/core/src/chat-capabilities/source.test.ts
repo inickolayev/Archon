@@ -113,6 +113,19 @@ describe('classifyCommands', () => {
 });
 
 describe('classifyMcpServers', () => {
+  test('an error is redacted before anyone sees it', () => {
+    const [server] = classifyMcpServers([
+      {
+        name: 'linear',
+        status: 'failed',
+        error: 'HTTP 401 from https://mcp.linear.app/sse?api_key=lin_123',
+        source: 'user',
+        toolCount: 0,
+      },
+    ]);
+    expect(server?.error).toBe('HTTP 401 from https://mcp.linear.app/sse');
+  });
+
   test('a server from the project’s .mcp.json is the project’s, the in-process one built in, the rest the factory’s', () => {
     const servers = classifyMcpServers([
       {

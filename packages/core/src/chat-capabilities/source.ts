@@ -11,6 +11,7 @@
  *   `.claude/commands`;
  * - `builtin` — everything else: the runtime's own commands.
  */
+import { redactMcpError } from './redact';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -116,7 +117,7 @@ export function classifyMcpServers(servers: readonly SessionMcpServer[]): ChatMc
       status: server.status,
       toolCount: server.toolCount,
     };
-    if (server.error !== undefined) entry.error = server.error;
+    if (server.error !== undefined) entry.error = redactMcpError(server.error);
     return entry;
   });
 }
