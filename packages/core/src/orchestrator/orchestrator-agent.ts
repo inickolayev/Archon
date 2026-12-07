@@ -301,6 +301,11 @@ export async function handleMessage(
       context.abortSignal === undefined
         ? stopHandle.signal
         : AbortSignal.any([stopHandle.signal, context.abortSignal]);
+    // ChessWin (chesswin-factory#46): messages sent while this turn runs reach the agent at
+    // its next step, when the provider takes messages into a live turn.
+    if (context.chatTurn !== undefined && caps.turnMessages === true) {
+      requestOptions.turnMessages = context.chatTurn.inbox.attach();
+    }
 
     // 5. Send to AI provider
     const aiClient = getAgentProvider(providerKey);
@@ -324,6 +329,7 @@ export async function handleMessage(
         session,
         conversation,
         requestOptions,
+        ...(context.chatTurn !== undefined ? { observeChunk: context.chatTurn.inbox.observe } : {}),
       },
       gateResolution,
       discoveredCodebase ?? null,

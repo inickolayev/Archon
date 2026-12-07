@@ -93,6 +93,11 @@ export interface HandleMessageContext {
    * chat turn's provider call reads it; a workflow the turn dispatches is not stopped by it.
    */
   readonly abortSignal?: AbortSignal;
+  /**
+   * ChessWin (chesswin-factory#46): set when the turn started from the conversation's queue.
+   * Messages sent while it runs are handed into it through this context's inbox.
+   */
+  readonly chatTurn?: import('../orchestrator/queued-turn').ChatTurnContext;
 }
 
 export type WorkflowRequest =

@@ -9,6 +9,12 @@ import type {
   HandleMessageContext,
 } from '@archon/core';
 import * as messageDb from '@archon/core/db/messages';
+import {
+  goesThroughQueue,
+  queuedDeliveryMetadata,
+  readDelivery,
+  rememberAttachments,
+} from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from '../adapters/web';
 import { checkedSSEWriter } from '../adapters/web/sse-writer';
 import { DASHBOARD_STREAM } from '../adapters/web/transport';
@@ -195,16 +201,29 @@ export function registerMessageRoutes(
     const message = dictated?.text ?? body.message;
 
     // Persist user message and pass DB ID to adapter for assistant message persistence
+    let queuedRow: messageDb.MessageRow | undefined;
     if (conv) {
-      const refused = await persistUserMessage(
+      const persisted = await persistUserMessage(
         c,
         conv,
         conversationId,
         { message, savedFiles },
         userId
       );
-      if (refused) return refused;
+      if (persisted instanceof Response) return persisted;
       webAdapter.setConversationDbId(conversationId, conv.id);
+      if (readDelivery(persisted.metadata)?.state === 'queued') queuedRow = persisted;
+    }
+
+    // ChessWin (chesswin-factory#46): a message saved queued is answered by a turn that
+    // takes it from the queue — the running one at its next step, or one next turn with
+    // whatever else is waiting. Its files wait in core under its id until then.
+    if (conv && queuedRow !== undefined) {
+      rememberAttachments(queuedRow.id, savedFiles);
+      const queued = await dispatchToOrchestrator(conversationId, message, { actor }, undefined, {
+        conversationDbId: conv.id,
+      });
+      return c.json({ ...queued, messageId: queuedRow.id, delivery: { state: 'queued' as const } });
     }
 
     // Pass savedFiles to dispatchToOrchestrator so cleanup happens inside the lock handler,
@@ -422,23 +441,27 @@ async function readJsonMessage(
   return { message: parsed.data.message, savedFiles: [] };
 }
 
-/** Saves the user message to history; on failure removes its uploads and returns the 500. */
+/**
+ * Saves the user message to history and answers with its row; on failure removes its
+ * uploads and returns the 500.
+ */
 async function persistUserMessage(
   c: Context,
   conv: Conversation,
   conversationId: string,
   { message, savedFiles }: MessageBody,
   userId: string | undefined
-): Promise<Response | undefined> {
+): Promise<Response | messageDb.MessageRow> {
   // Omit path from persisted metadata — the on-disk file is ephemeral and will be
   // deleted after the AI processes it; storing stale paths would confuse future readers.
-  const meta =
+  const files =
     savedFiles.length > 0
       ? { files: savedFiles.map(f => ({ name: f.name, mimeType: f.mimeType, size: f.size })) }
       : undefined;
+  // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
+  const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(files) : files;
   try {
-    await messageDb.addMessage(conv.id, 'user', message, meta, userId);
-    return undefined;
+    return await messageDb.addMessage(conv.id, 'user', message, meta, userId);
   } catch (e: unknown) {
     getLog().error({ err: e, conversationId: conv.id }, 'message_persistence_failed');
     for (const file of savedFiles) {

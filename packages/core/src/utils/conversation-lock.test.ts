@@ -359,3 +359,70 @@ describe('ConversationLockManager.cancel', () => {
     expect(manager.cancel('conv-a', secondTurn)).toBe(false);
   });
 });
+
+// ChessWin (chesswin-factory#46): messages that arrive while a turn runs are not a turn
+// each. Whatever the running turn does not take goes to ONE next turn, so a conversation
+// holds at most one waiting "drain" however many messages arrive.
+describe('ConversationLockManager — one waiting drain per conversation', () => {
+  test('a second coalescing turn joins the waiting one instead of queueing behind it', async () => {
+    const manager = new ConversationLockManager(10);
+    const log: string[] = [];
+    const running = gate(log, 'running');
+    const drain = gate(log, 'drain');
+    const extra = gate(log, 'extra');
+
+    await manager.acquireLock('conv-a', running.handler, { coalesce: true });
+    const queued = await manager.acquireLock('conv-a', drain.handler, { coalesce: true });
+    const joined = await manager.acquireLock('conv-a', extra.handler, { coalesce: true });
+    expect(queued.status).toBe('queued-conversation');
+    expect(joined).toEqual({ status: 'queued-conversation', turnId: queued.turnId });
+    expect(manager.getStats().queuedTotal).toBe(1);
+
+    running.release();
+    await drainUntilStarted(log, 2);
+    drain.release();
+    await drainUntilIdle(manager);
+    expect(log).toEqual(['running', 'drain']);
+  });
+
+  test('a turn that does not coalesce still queues on its own', async () => {
+    const manager = new ConversationLockManager(10);
+    const log: string[] = [];
+    const running = gate(log, 'running');
+    const drain = gate(log, 'drain');
+    const command = gate(log, 'command');
+
+    await manager.acquireLock('conv-a', running.handler);
+    await manager.acquireLock('conv-a', drain.handler, { coalesce: true });
+    await manager.acquireLock('conv-a', command.handler);
+    expect(manager.getStats().queuedTotal).toBe(2);
+
+    running.release();
+    await drainUntilStarted(log, 2);
+    drain.release();
+    await drainUntilStarted(log, 3);
+    command.release();
+    await drainUntilIdle(manager);
+    expect(log).toEqual(['running', 'drain', 'command']);
+  });
+
+  test('once the waiting drain has started, the next one queues anew', async () => {
+    const manager = new ConversationLockManager(10);
+    const log: string[] = [];
+    const running = gate(log, 'running');
+    const drain = gate(log, 'drain');
+    const later = gate(log, 'later');
+
+    await manager.acquireLock('conv-a', running.handler, { coalesce: true });
+    await manager.acquireLock('conv-a', drain.handler, { coalesce: true });
+    running.release();
+    await drainUntilStarted(log, 2);
+    const next = await manager.acquireLock('conv-a', later.handler, { coalesce: true });
+    expect(next.status).toBe('queued-conversation');
+    drain.release();
+    await drainUntilStarted(log, 3);
+    later.release();
+    await drainUntilIdle(manager);
+    expect(log).toEqual(['running', 'drain', 'later']);
+  });
+});

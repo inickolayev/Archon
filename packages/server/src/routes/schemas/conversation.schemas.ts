@@ -2,6 +2,7 @@
  * Zod schemas for conversation and message API endpoints.
  */
 import { z } from '@hono/zod-openapi';
+import { messageDeliverySchema } from './chat-turn.schemas';
 import { conversationRowSchema } from '@archon/core/schemas/conversation';
 import { messageRowSchema } from '@archon/core/schemas/message';
 import { MAX_FILES_PER_MESSAGE, MAX_UPLOAD_BYTES } from '../../uploads/attachments';
@@ -54,6 +55,9 @@ export const createConversationResponseSchema = z
     dispatched: z.boolean().optional(),
     /** The dispatched reply, when a message was given: what a stop names. */
     turnId: z.string().optional(),
+    // ChessWin (chesswin-factory#46): the first message, saved queued.
+    messageId: z.string().optional(),
+    delivery: messageDeliverySchema.optional(),
     // ChessWin: where a chat created with `branch` works (chesswin-factory#45).
     branch: z.string().optional(),
     workingPath: z.string().optional(),
@@ -126,6 +130,10 @@ export const dispatchResponseSchema = z
     status: z.string(),
     /** Names the reply this dispatch started or queued; `POST .../cancel` stops it by this id. */
     turnId: z.string(),
+    // ChessWin (chesswin-factory#46): the message saved, and where it is — `queued` until a
+    // turn takes it (DELETE …/messages/{messageId}/delivery takes it back until then).
+    messageId: z.string().optional(),
+    delivery: messageDeliverySchema.optional(),
   })
   .openapi('DispatchResponse');
 

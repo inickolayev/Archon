@@ -8,6 +8,7 @@ import {
   type IPlatformAdapter,
 } from '@archon/core';
 import * as conversationDb from '@archon/core/db/conversations';
+import { notifyQueued, runQueuedTurn } from '@archon/core/utils/chat-turns';
 import { MirrorBuffer, withOutboundMirror } from '../adapters/mirror';
 import type { WebAdapter } from '../adapters/web';
 import { getLog } from './api-route-kit';
@@ -39,6 +40,18 @@ async function resolveTelegramMirror(
   return { adapter, buffer: new MirrorBuffer() };
 }
 
+/**
+ * ChessWin (chesswin-factory#46): the message was saved queued in this conversation. The
+ * dispatch is then a drain: it joins the conversation's one waiting drain, and when it runs
+ * it answers whatever is still queued — the message text passed to the dispatch is not
+ * used. Attachments are not passed either: they wait in core under the message's id.
+ */
+export interface QueuedDispatch {
+  conversationDbId: string;
+  /** Messages queued before a restart wait behind whatever ran then: merged, never delivered. */
+  behind?: boolean;
+}
+
 // Shared lock/dispatch/error handling for message and workflow endpoints
 
 export function createOrchestratorDispatch(
@@ -50,77 +63,103 @@ export function createOrchestratorDispatch(
     conversationId: string,
     message: string,
     extraContext: Omit<HandleMessageContext, 'isolationHints'>,
-    filesToCleanup?: AttachedFile[]
+    filesToCleanup?: AttachedFile[],
+    queue?: QueuedDispatch
   ): Promise<{ accepted: boolean; status: string; turnId: string }> {
     // A conversation born in Telegram is answered in Telegram too, even when
     // the question was typed in the browser — the person on the phone must not
     // be left staring at their own unanswered message. The web delivery is
     // unconditional; the mirror is best effort and only ever logged.
     const telegramMirror = await resolveTelegramMirror(conversationId, getTelegramAdapter);
+    // ChessWin (chesswin-factory#46): a turn running now takes it at its next step.
+    if (queue !== undefined) notifyQueued(queue.conversationDbId);
+    // Set once the lock answers: a drain that had to wait takes leftovers (merged).
+    let behind = queue?.behind === true;
 
-    const result = await lockManager.acquireLock(conversationId, async (signal, turnId) => {
-      // Emit lock:true at handler start so the UI knows processing has begun, and which
-      // turn a Stop names. Fire-and-forget: with no SSE stream connected yet, it is buffered.
-      webAdapter.emitLockEvent(conversationId, true, turnId);
-      try {
-        const deliverTo =
-          telegramMirror === null
-            ? webAdapter
-            : withOutboundMirror(webAdapter, (text, metadata) => {
-                telegramMirror.buffer.capture(text, metadata);
-              });
-        await handleMessage(deliverTo, conversationId, message, {
-          isolationHints: { workflowType: 'thread', workflowId: conversationId },
-          ...extraContext,
-          abortSignal: signal,
-        });
-      } catch (error) {
-        getLog().error({ err: error, conversationId }, 'handle_message_failed');
+    const result = await lockManager.acquireLock(
+      conversationId,
+      async (signal, turnId) => {
+        // Emit lock:true at handler start so the UI knows processing has begun, and which
+        // turn a Stop names. Fire-and-forget: with no SSE stream connected yet, it is buffered.
+        webAdapter.emitLockEvent(conversationId, true, turnId);
         try {
-          await webAdapter.emitSSE(
-            conversationId,
-            JSON.stringify({
-              type: 'error',
-              message: `Failed to process message: ${(error as Error).message ?? 'unknown error'}. Try /reset if the problem persists.`,
-              classification: 'transient',
-              timestamp: Date.now(),
-            })
-          );
-        } catch (sseError) {
-          getLog().error({ err: sseError, conversationId }, 'sse_error_emit_failed');
-        }
-      } finally {
-        // Flush after the turn, not per chunk: streaming sends the answer one
-        // delta at a time and a phone should get one message, not fifty.
-        if (telegramMirror !== null) {
-          for (const mirrored of telegramMirror.buffer.take()) {
-            try {
-              await telegramMirror.adapter.sendMessage(conversationId, mirrored.text);
-            } catch (mirrorError) {
-              // Never fails the web answer — it is already delivered.
-              getLog().error(
-                { err: mirrorError, conversationId },
-                'telegram_mirror.delivery_failed'
-              );
+          const deliverTo =
+            telegramMirror === null
+              ? webAdapter
+              : withOutboundMirror(webAdapter, (text, metadata) => {
+                  telegramMirror.buffer.capture(text, metadata);
+                });
+          const context = {
+            isolationHints: { workflowType: 'thread' as const, workflowId: conversationId },
+            ...extraContext,
+            abortSignal: signal,
+          };
+          if (queue === undefined) {
+            await handleMessage(deliverTo, conversationId, message, context);
+          } else {
+            await runQueuedTurn({
+              conversationDbId: queue.conversationDbId,
+              turnId,
+              signal,
+              behind,
+              run: (queuedMessage, extra) =>
+                handleMessage(deliverTo, conversationId, queuedMessage, {
+                  ...context,
+                  ...extra,
+                  userMessagePersisted: true,
+                }),
+            });
+          }
+        } catch (error) {
+          getLog().error({ err: error, conversationId }, 'handle_message_failed');
+          try {
+            await webAdapter.emitSSE(
+              conversationId,
+              JSON.stringify({
+                type: 'error',
+                message: `Failed to process message: ${(error as Error).message ?? 'unknown error'}. Try /reset if the problem persists.`,
+                classification: 'transient',
+                timestamp: Date.now(),
+              })
+            );
+          } catch (sseError) {
+            getLog().error({ err: sseError, conversationId }, 'sse_error_emit_failed');
+          }
+        } finally {
+          // Flush after the turn, not per chunk: streaming sends the answer one
+          // delta at a time and a phone should get one message, not fifty.
+          if (telegramMirror !== null) {
+            for (const mirrored of telegramMirror.buffer.take()) {
+              try {
+                await telegramMirror.adapter.sendMessage(conversationId, mirrored.text);
+              } catch (mirrorError) {
+                // Never fails the web answer — it is already delivered.
+                getLog().error(
+                  { err: mirrorError, conversationId },
+                  'telegram_mirror.delivery_failed'
+                );
+              }
+            }
+          }
+          await webAdapter.emitLockEvent(conversationId, false);
+          // Clean up uploaded files AFTER handleMessage completes so the AI subprocess
+          // has had a chance to read them. Doing this in the HTTP handler's finally block
+          // would delete files while the fire-and-forget lock handler is still running.
+          // The directory is shared with uploads that have not written their first file yet.
+          if (filesToCleanup) {
+            for (const f of filesToCleanup) {
+              await unlink(f.path).catch((err: NodeJS.ErrnoException) => {
+                if (err.code !== 'ENOENT') {
+                  getLog().warn({ err, filePath: f.path, conversationId }, 'upload.cleanup_failed');
+                }
+              });
             }
           }
         }
-        await webAdapter.emitLockEvent(conversationId, false);
-        // Clean up uploaded files AFTER handleMessage completes so the AI subprocess
-        // has had a chance to read them. Doing this in the HTTP handler's finally block
-        // would delete files while the fire-and-forget lock handler is still running.
-        // The directory is shared with uploads that have not written their first file yet.
-        if (filesToCleanup) {
-          for (const f of filesToCleanup) {
-            await unlink(f.path).catch((err: NodeJS.ErrnoException) => {
-              if (err.code !== 'ENOENT') {
-                getLog().warn({ err, filePath: f.path, conversationId }, 'upload.cleanup_failed');
-              }
-            });
-          }
-        }
-      }
-    });
+      },
+      queue === undefined ? undefined : { coalesce: true }
+    );
+    if (result.status === 'queued-conversation') behind = true;
 
     if (result.status === 'queued-conversation' || result.status === 'queued-capacity') {
       // Intentionally fire-and-forget: the lock-acquire signal (locked: true) is sent

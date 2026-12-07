@@ -24,6 +24,18 @@ interface QueuedMessage {
   handler: LockHandler;
   turnId: string;
   timestamp: number;
+  /** ChessWin (chesswin-factory#46): a later coalescing acquisition joins this entry. */
+  coalesce?: boolean;
+}
+
+/**
+ * ChessWin (chesswin-factory#46): `coalesce` — the handler takes whatever is waiting for the
+ * conversation when it starts (the queued-message drain), so a second one waiting behind the
+ * same turn would find nothing. A coalescing acquisition joins the conversation's waiting
+ * coalescing entry and answers with its turn id.
+ */
+export interface LockOptions {
+  coalesce?: boolean;
 }
 
 /**
@@ -99,27 +111,32 @@ export class ConversationLockManager {
    * @param conversationId - Unique conversation identifier
    * @param handler - Async function to execute
    */
-  acquireLock(conversationId: string, handler: LockHandler): Promise<LockAcquisitionResult> {
-    return this.admit(conversationId, handler, randomUUID());
+  acquireLock(
+    conversationId: string,
+    handler: LockHandler,
+    options?: LockOptions
+  ): Promise<LockAcquisitionResult> {
+    return this.admit(conversationId, handler, randomUUID(), options?.coalesce === true);
   }
 
   /** Start or queue one turn; a queued turn keeps the id its acquisition returned. */
   private async admit(
     conversationId: string,
     handler: LockHandler,
-    turnId: string
+    turnId: string,
+    coalesce = false
   ): Promise<LockAcquisitionResult> {
     // Check if conversation already active - queue if yes
     if (this.activeConversations.has(conversationId)) {
-      this.queueMessage(conversationId, handler, turnId);
-      return { status: 'queued-conversation', turnId };
+      const waiting = this.queueMessage(conversationId, handler, turnId, coalesce);
+      return { status: 'queued-conversation', turnId: waiting };
     }
 
     // Check if at max capacity - queue if yes
     if (this.activeConversations.size >= this.maxConcurrent) {
       getLog().info({ maxConcurrent: this.maxConcurrent, conversationId }, 'queued_at_capacity');
-      this.queueMessage(conversationId, handler, turnId);
-      return { status: 'queued-capacity', turnId };
+      const waiting = this.queueMessage(conversationId, handler, turnId, coalesce);
+      return { status: 'queued-capacity', turnId: waiting };
     }
 
     // Execute immediately
@@ -179,18 +196,31 @@ export class ConversationLockManager {
    * Add message to conversation queue
    * @param conversationId - Unique conversation identifier
    * @param handler - Async function to queue
+   * @returns The turn id of the queued entry: a coalescing one may join a waiting entry.
    */
-  private queueMessage(conversationId: string, handler: LockHandler, turnId: string): void {
+  private queueMessage(
+    conversationId: string,
+    handler: LockHandler,
+    turnId: string,
+    coalesce = false
+  ): string {
     const queue = this.messageQueues.get(conversationId) ?? [];
     if (!this.messageQueues.has(conversationId)) {
       this.messageQueues.set(conversationId, queue);
+    }
+    const joined = coalesce ? queue.find(entry => entry.coalesce === true) : undefined;
+    if (joined !== undefined) {
+      getLog().debug({ conversationId, queueLength: queue.length }, 'message_coalesced');
+      return joined.turnId;
     }
     queue.push({
       handler,
       turnId,
       timestamp: this.now(),
+      ...(coalesce ? { coalesce } : {}),
     });
     getLog().debug({ conversationId, queueLength: queue.length }, 'message_queued');
+    return turnId;
   }
 
   /**
@@ -209,7 +239,7 @@ export class ConversationLockManager {
     const waitTime = this.now() - next.timestamp;
     getLog().debug({ conversationId, waitTimeMs: waitTime }, 'queued_message_processing');
 
-    await this.admit(conversationId, next.handler, next.turnId);
+    await this.admit(conversationId, next.handler, next.turnId, next.coalesce === true);
   }
 
   /**

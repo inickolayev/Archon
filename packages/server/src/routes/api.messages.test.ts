@@ -469,7 +469,8 @@ describe('POST /api/conversations/:id/message', () => {
       MOCK_CONV.id,
       'user',
       'Test message',
-      undefined,
+      // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
+      { delivery: { state: 'queued' } },
       undefined
     );
   });

@@ -13,7 +13,7 @@ mock.module('../db/conversations', () => ({
 const mockAddMessage = mock(async (..._args: unknown[]) => ({ id: 'msg-1' }));
 mock.module('../db/messages', () => ({ addMessage: mockAddMessage }));
 
-const { persistInboundMessage } = await import('./inbound-message');
+const { persistInboundMessage, persistInboundMessageRow } = await import('./inbound-message');
 
 describe('persistInboundMessage', () => {
   beforeEach(() => {
@@ -107,5 +107,36 @@ describe('persistInboundMessage', () => {
         text: 'hello',
       })
     ).resolves.toBe(false);
+  });
+});
+
+describe('persistInboundMessageRow (chesswin-factory#46)', () => {
+  beforeEach(() => {
+    mockGetOrAdoptConversation.mockImplementation(async () => ({ id: 'conv-db-1' }));
+    mockAddMessage.mockImplementation(async () => ({ id: 'msg-7' }));
+  });
+
+  test('answers with the row it wrote and its conversation', async () => {
+    const row = await persistInboundMessageRow({
+      platformType: 'telegram',
+      platformConversationId: '4242:2',
+      text: 'и ещё одно',
+      metadata: { delivery: { state: 'queued' } },
+    });
+    expect(row).toEqual({ messageId: 'msg-7', conversationDbId: 'conv-db-1' });
+    expect(mockAddMessage.mock.calls.at(-1)?.[3]).toEqual({ delivery: { state: 'queued' } });
+  });
+
+  test('answers null when the write fails, and never throws', async () => {
+    mockAddMessage.mockImplementation(async () => {
+      throw new Error('db down');
+    });
+    expect(
+      await persistInboundMessageRow({
+        platformType: 'telegram',
+        platformConversationId: '4242:2',
+        text: 'x',
+      })
+    ).toBeNull();
   });
 });
