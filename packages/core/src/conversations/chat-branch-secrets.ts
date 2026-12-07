@@ -16,8 +16,15 @@
 import { randomUUID } from 'node:crypto';
 import { rename, stat, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
+import { createLogger } from '@archon/paths';
 import { loadWorktreeConfig } from '../workflows/worktree-setup';
 import { runGit, setUpstream, tryGit } from './chat-branch-git';
+
+let cachedLog: ReturnType<typeof createLogger> | undefined;
+function getLog(): ReturnType<typeof createLogger> {
+  if (!cachedLog) cachedLog = createLogger('conversations.chat-branch-secrets');
+  return cachedLog;
+}
 
 /** Known secret files, in gitignore syntax. Matched without regard to case. */
 export const SECRET_PATTERNS: readonly string[] = [
@@ -67,9 +74,18 @@ function relativeEntries(entries: readonly string[] | undefined): string[] {
 async function copiedFiles(repo: string, entry: string): Promise<string[]> {
   const info = await stat(join(repo, entry)).catch(() => null);
   if (info === null || !info.isDirectory()) return [entry];
-  const listed = await tryGit(repo, ['ls-files', '-z', '--others', '--', `:(literal)${entry}`]);
-  if (!listed.ok) throw new Error(`copied files under ${entry}: ${listed.stderr}`);
-  return listed.stdout.split('\0').filter(path => path.length > 0);
+  // A directory the project ignores (node_modules) stays whole: nothing under it can be
+  // staged anyway, and listing it can mean hundreds of thousands of files.
+  if ((await tryGit(repo, ['check-ignore', '-q', '--', entry])).ok) return [entry];
+  try {
+    const listed = await tryGit(repo, ['ls-files', '-z', '--others', '--', `:(literal)${entry}`]);
+    if (!listed.ok) throw new Error(listed.stderr);
+    return listed.stdout.split('\0').filter(path => path.length > 0);
+  } catch (error) {
+    // Never fail a chat over this: the whole directory is the safe side.
+    getLog().warn({ err: error, entry }, 'chat_branch.copied_dir_listing_failed');
+    return [entry];
+  }
 }
 
 /** A configured path as git names it from the worktree root (`./a/../b/` is `b`), or null. */

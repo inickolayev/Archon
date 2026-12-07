@@ -6,7 +6,7 @@
  * connection.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { chmod, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { removeTempTree, trackTempRoots } from '@archon/paths/test-utils';
 import { setLogLevel } from '@archon/paths';
@@ -322,6 +322,42 @@ describe('secrets stay out of the WIP commit', () => {
 });
 
 describe('a copied directory', () => {
+  test('one the project ignores (node_modules) stays one pattern, however many files it holds', async () => {
+    // ChessWin copies node_modules: listing its files outgrew git's 1 MB output buffer and
+    // failed every chat's first turn. Over 1 MB of names here.
+    await appendFile(join(project.repo, '.gitignore'), 'node_modules/\n');
+    const long = 'p'.repeat(180);
+    for (let d = 0; d < 30; d++) {
+      const dir = join(project.repo, 'node_modules', `${long}-${String(d)}`);
+      await mkdir(dir, { recursive: true });
+      await Promise.all(
+        Array.from({ length: 200 }, (_, f) =>
+          writeFile(join(dir, `module-file-${String(f)}.js`), '')
+        )
+      );
+    }
+    await setProjectWorktreeConfig(['node_modules', '.env']);
+
+    const patterns = await wipExcludedPatterns(project.repo);
+    const chat = await ensureChatBranch(await insertConversation(db, codebase.id, 'nm'), [
+      codebase,
+    ]);
+
+    expect(patterns).toContain('/node_modules');
+    expect(patterns.filter(p => p.startsWith('/node_modules/'))).toEqual([]);
+    expect(chat.cwd).not.toBeNull();
+    expect(await git(chat.cwd as string, 'status', '--porcelain')).toBe('');
+  });
+
+  test('one the project does not ignore is listed by the files it copies', async () => {
+    await setProjectWorktreeConfig(['conf', '.env']);
+
+    const patterns = await wipExcludedPatterns(project.repo);
+
+    expect(patterns).toContain('/conf/local.json');
+    expect(patterns).not.toContain('/conf');
+  });
+
   test('only the files copied into it are kept out; new files there are work', async () => {
     await setProjectWorktreeConfig(['conf', '.env']);
     const other = await ensureChatBranch(await insertConversation(db, codebase.id, 'dir'), [
