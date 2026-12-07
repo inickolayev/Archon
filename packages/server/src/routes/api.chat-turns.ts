@@ -6,14 +6,17 @@
  * message back is part of writing to the chat, not of reading it.
  */
 import { type OpenAPIHono, createRoute } from '@hono/zod-openapi';
-import { dropAttachments, unqueueMessage } from '@archon/core/utils/chat-turns';
+import type { ConversationLockManager } from '@archon/core';
+import { countQueued, dropAttachments, unqueueMessage } from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from '../adapters/web';
-import { authorizeDispatchConversation } from './api-request-auth';
+import { authorizeConversation, authorizeDispatchConversation } from './api-request-auth';
 import { apiError, getLog, jsonError, openApiRouteRegistrar } from './api-route-kit';
 import {
+  conversationTurnStateSchema,
   messageDeliveryParamsSchema,
   unqueueMessageResponseSchema,
 } from './schemas/chat-turn.schemas';
+import { conversationIdParamsSchema } from './schemas/conversation.schemas';
 
 /** Why a message cannot be taken back: the agent has it already. */
 export const ALREADY_WITH_AGENT = 'сообщение уже у агента — ход можно только остановить';
@@ -43,12 +46,56 @@ const unqueueMessageRoute = createRoute({
   },
 });
 
+const conversationTurnRoute = createRoute({
+  method: 'get',
+  path: '/api/conversations/{id}/turn',
+  tags: ['Conversations'],
+  summary: 'Whether the chat is answering, and how many messages wait',
+  description:
+    '`answering` while a turn of the chat runs, with the id a stop names; `queued` counts the ' +
+    'messages the agent has not taken yet. A message sent while the chat answers reaches the ' +
+    'running turn at its next step, or one next turn.',
+  request: { params: conversationIdParamsSchema },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: conversationTurnStateSchema } },
+      description: 'The chat turn state',
+    },
+    401: jsonError('Authentication required'),
+    404: jsonError('Not found'),
+    500: jsonError('Server error'),
+    503: jsonError('Identity backend unavailable'),
+  },
+});
+
 export interface ChatTurnRouteDeps {
   webAdapter: Pick<WebAdapter, 'emitSSE'>;
+  lockManager: Pick<ConversationLockManager, 'activeTurn'>;
 }
 
-export function registerChatTurnRoutes(app: OpenAPIHono, { webAdapter }: ChatTurnRouteDeps): void {
+export function registerChatTurnRoutes(
+  app: OpenAPIHono,
+  { webAdapter, lockManager }: ChatTurnRouteDeps
+): void {
   const registerOpenApiRoute = openApiRouteRegistrar(app);
+
+  registerOpenApiRoute(conversationTurnRoute, async c => {
+    const conversationId = c.req.param('id') ?? '';
+    try {
+      const access = await authorizeConversation(c, { platformId: conversationId }, 'read');
+      if ('error' in access) return access.error;
+      const turn = lockManager.activeTurn(conversationId);
+      const queued = await countQueued(access.conversation.id);
+      return c.json(
+        turn === undefined
+          ? { state: 'idle' as const, queued }
+          : { state: 'answering' as const, turnId: turn.turnId, queued }
+      );
+    } catch (error) {
+      getLog().error({ err: error, conversationId }, 'chat_turns.state_failed');
+      return apiError(c, 500, 'Failed to read the chat turn state');
+    }
+  });
 
   registerOpenApiRoute(unqueueMessageRoute, async c => {
     const conversationId = c.req.param('id') ?? '';

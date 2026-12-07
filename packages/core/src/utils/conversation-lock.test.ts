@@ -426,3 +426,18 @@ describe('ConversationLockManager — one waiting drain per conversation', () =>
     expect(log).toEqual(['running', 'drain', 'later']);
   });
 });
+
+// ChessWin (chesswin-factory#46): what a chat's state reads — is it answering, which turn.
+describe('ConversationLockManager — the running turn of a conversation', () => {
+  test('names the active turn while it runs, and nothing once it ended', async () => {
+    const manager = new ConversationLockManager(10);
+    const log: string[] = [];
+    const running = gate(log, 'running');
+    expect(manager.activeTurn('conv-a')).toBeUndefined();
+    const started = await manager.acquireLock('conv-a', running.handler);
+    expect(manager.activeTurn('conv-a')).toEqual({ turnId: started.turnId });
+    running.release();
+    await drainUntilIdle(manager);
+    expect(manager.activeTurn('conv-a')).toBeUndefined();
+  });
+});

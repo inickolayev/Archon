@@ -29,6 +29,15 @@ export const unqueueMessageResponseSchema = z
   })
   .openapi('UnqueueMessageResponse');
 
+/** GET /api/conversations/{id}/turn response: is the chat answering, and what waits. */
+export const conversationTurnStateSchema = z
+  .object({
+    state: z.enum(['answering', 'idle']),
+    turnId: z.string().optional(),
+    queued: z.number().int(),
+  })
+  .openapi('ConversationTurnState');
+
 /**
  * The lists core accepts (`turn-model.ts`), restated so the schemas load no database code;
  * `api.chat-turns.test.ts` holds them equal.

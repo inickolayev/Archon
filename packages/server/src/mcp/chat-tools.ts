@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ApiCall } from './api-client';
+import { turnFieldsOf, turnModelInput } from './chat-turn-tools';
 import { apiFailure, asArray, asRecord, jsonResult, pick, respond } from './tool-kit';
 
 const DEFAULT_WAIT_SECONDS = 120;
@@ -30,7 +31,8 @@ const conversationFields = [
 ] as const;
 
 function toMessage(row: unknown): Record<string, unknown> {
-  return pick(row, ['id', 'role', 'content', 'created_at']);
+  // ChessWin (chesswin-factory#46): a message's delivery, an answer's model.
+  return { ...pick(row, ['id', 'role', 'content', 'created_at']), ...turnFieldsOf(row) };
 }
 
 /** Messages that follow `afterId` in `rows` (all of them when the id is unknown or absent). */
@@ -160,23 +162,33 @@ export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatTo
           .max(MAX_WAIT_SECONDS)
           .optional()
           .describe(`Default ${DEFAULT_WAIT_SECONDS}, maximum ${MAX_WAIT_SECONDS}`),
+        // ChessWin (chesswin-factory#46).
+        ...turnModelInput,
       },
     },
-    async ({ conversationId, message, waitSeconds }) => {
+    async ({ conversationId, message, waitSeconds, tier, effort }) => {
       const path = `/api/conversations/${encodeURIComponent(conversationId)}`;
       const before = await call('GET', `${path}/messages`, { query: { limit: 1 } });
       if (!before.ok) return apiFailure(before);
       const lastSeen = asRecord(asArray(before.data).at(-1)).id;
       const baseline = typeof lastSeen === 'string' ? lastSeen : undefined;
 
-      const sent = await call('POST', `${path}/message`, { body: { message } });
+      const sent = await call('POST', `${path}/message`, {
+        body: {
+          message,
+          ...(tier !== undefined ? { tier } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+        },
+      });
       if (!sent.ok) return apiFailure(sent);
+      // ChessWin (chesswin-factory#46): the message's id, where it is, and the turn, if known.
+      const receipt = pick(sent.data, ['messageId', 'delivery', 'turnId']);
 
       const deadline = now() + (waitSeconds ?? DEFAULT_WAIT_SECONDS) * 1000;
       for (;;) {
         const running = await isTurnRunning(call, conversationId);
         if (running === false) break;
-        if (now() >= deadline) return jsonResult({ status: 'running', conversationId });
+        if (now() >= deadline) return jsonResult({ status: 'running', conversationId, ...receipt });
         await sleep(POLL_INTERVAL_MS);
       }
 
@@ -187,7 +199,7 @@ export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatTo
       const reply = messagesAfter(asArray(after.data), baseline)
         .filter(row => asRecord(row).role === 'assistant')
         .map(toMessage);
-      return jsonResult({ status: 'done', conversationId, reply });
+      return jsonResult({ status: 'done', conversationId, ...receipt, reply });
     }
   );
 

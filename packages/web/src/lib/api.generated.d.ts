@@ -2007,6 +2007,83 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/conversations/{id}/turn': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Whether the chat is answering, and how many messages wait
+     * @description `answering` while a turn of the chat runs, with the id a stop names; `queued` counts the messages the agent has not taken yet. A message sent while the chat answers reaches the running turn at its next step, or one next turn.
+     */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description The chat turn state */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['ConversationTurnState'];
+          };
+        };
+        /** @description Authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Server error */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Identity backend unavailable */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/conversations/{id}/messages/{messageId}/delivery': {
     parameters: {
       query?: never;
@@ -7412,6 +7489,12 @@ export interface components {
     };
     CancelConversationBody: {
       turnId: string;
+    };
+    ConversationTurnState: {
+      /** @enum {string} */
+      state: 'answering' | 'idle';
+      turnId?: string;
+      queued: number;
     };
     UnqueueMessageResponse: {
       messageId: string;

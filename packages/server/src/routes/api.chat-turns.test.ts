@@ -27,10 +27,17 @@ const { registerChatTurnRoutes } = await import('./api.chat-turns');
 
 const emitted: string[] = [];
 const app = new OpenAPIHono({ defaultHook: validationErrorHook });
+const running = new Map<string, string>();
 registerChatTurnRoutes(app, {
   webAdapter: {
     emitSSE: async (_id: string, event: string) => {
       emitted.push(event);
+    },
+  },
+  lockManager: {
+    activeTurn: (conversationId: string) => {
+      const turnId = running.get(conversationId);
+      return turnId === undefined ? undefined : { turnId };
     },
   },
 });
@@ -94,6 +101,27 @@ describe('DELETE /api/conversations/{id}/messages/{messageId}/delivery', () => {
   test('an unknown chat is not found', async () => {
     const res = await unqueue('web-404', 'whatever');
     expect(res.status).toBe(404);
+  });
+});
+
+describe('GET /api/conversations/{id}/turn', () => {
+  test('answering, with its turn and how many messages wait', async () => {
+    running.set('web-1', 'turn-a');
+    await addMessage('conv-1', 'user', 'B', queuedDeliveryMetadata());
+    await addMessage('conv-1', 'user', 'C', queuedDeliveryMetadata());
+    const res = await app.request('/api/conversations/web-1/turn');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ state: 'answering', turnId: 'turn-a', queued: 2 });
+    running.delete('web-1');
+  });
+
+  test('idle with nothing waiting', async () => {
+    const res = await app.request('/api/conversations/web-2/turn');
+    expect(await res.json()).toEqual({ state: 'idle', queued: 0 });
+  });
+
+  test('an unknown chat is not found', async () => {
+    expect((await app.request('/api/conversations/web-404/turn')).status).toBe(404);
   });
 });
 

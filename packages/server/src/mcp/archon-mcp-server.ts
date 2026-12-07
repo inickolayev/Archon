@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ApiCall } from './api-client';
 import { registerChatTools, type ChatToolDeps } from './chat-tools';
+import { registerChatTurnTools } from './chat-turn-tools';
 import { registerRunTools } from './run-tools';
 
 /**
@@ -11,6 +12,8 @@ import { registerRunTools } from './run-tools';
 export function createArchonMcpServer(call: ApiCall, deps: ChatToolDeps = {}): McpServer {
   const server = new McpServer({ name: 'archon', version: '1.0.0' });
   registerChatTools(server, call, deps);
+  // ChessWin (chesswin-factory#46): a chat's turn and queue.
+  registerChatTurnTools(server, call);
   registerRunTools(server, call, deps);
   return server;
 }

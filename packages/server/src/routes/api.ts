@@ -169,7 +169,7 @@ export function registerApiRoutes(
   registerConversationRoutes(app, { webAdapter, dispatchToOrchestrator });
   registerMessageRoutes(app, { webAdapter, dispatchToOrchestrator, lockManager });
   // ChessWin: a chat's queue and turns (chesswin-factory#46).
-  registerChatTurnRoutes(app, { webAdapter });
+  registerChatTurnRoutes(app, { webAdapter, lockManager });
   registerCodebaseRoutes(app, registration);
 
   app.doc('/api/openapi.json', {

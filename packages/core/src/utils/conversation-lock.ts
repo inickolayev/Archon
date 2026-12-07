@@ -192,6 +192,12 @@ export class ConversationLockManager {
     return true;
   }
 
+  /** ChessWin (chesswin-factory#46): the conversation's running turn, if one runs now. */
+  activeTurn(conversationId: string): { turnId: string } | undefined {
+    const active = this.activeConversations.get(conversationId);
+    return active === undefined ? undefined : { turnId: active.turnId };
+  }
+
   /**
    * Add message to conversation queue
    * @param conversationId - Unique conversation identifier
