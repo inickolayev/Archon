@@ -46,7 +46,7 @@ function getLog(): ReturnType<typeof createLogger> {
 }
 
 /** `lastActivityAt` is written at most this often: it dates an interruption, not a step. */
-const ACTIVITY_WRITE_INTERVAL_MS = 30_000;
+export const ACTIVITY_WRITE_INTERVAL_MS = 30_000;
 
 /** Chunks the agent writes: after a finished step, they belong to a step that read its input. */
 const AGENT_ACTIVITY: ReadonlySet<MessageChunk['type']> = new Set([
@@ -96,6 +96,8 @@ export interface TurnInboxInput {
   /** The message that carries the turn's record. */
   recordMessageId: string;
   now?: () => number;
+  /** How often the record is checked for a write when no chunk comes (tests shorten it). */
+  activityIntervalMs?: number;
 }
 
 export function openTurnInbox(input: TurnInboxInput): TurnInbox {
@@ -166,6 +168,15 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
     await store.touchTurnRecord(recordMessageId, turnId, at);
   }
 
+  // The record moves while the turn is open even through a long tool call with no chunks:
+  // another process on the same database tells a live turn from a cut one by it (review #46).
+  const heartbeat = setInterval(() => {
+    touch().catch((error: unknown) => {
+      getLog().warn({ ...log, err: error }, 'turn_inbox.touch_failed');
+    });
+  }, input.activityIntervalMs ?? ACTIVITY_WRITE_INTERVAL_MS);
+  heartbeat.unref?.();
+
   return {
     attach(): AsyncIterable<string> {
       channel ??= createTurnMessageQueue();
@@ -197,6 +208,7 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
 
     async close(): Promise<void> {
       closed = true;
+      clearInterval(heartbeat);
       channel?.close();
       if (openInboxes.get(conversationDbId) === signal) openInboxes.delete(conversationDbId);
       try {

@@ -226,6 +226,29 @@ describe('Не потерять доставленное (review #46)', () => {
 });
 
 describe('the turn record', () => {
+  test('a long tool call with no chunks still moves lastActivityAt: the turn is alive', async () => {
+    let now = 0;
+    const inbox = openTurnInbox({
+      conversationDbId: 'conv-1',
+      turnId: 'turn-a',
+      recordMessageId: first,
+      now: () => now,
+      activityIntervalMs: 5,
+    });
+    now = 31_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const record = store.readTurn(
+      (
+        await db.query<{ metadata: string }>(
+          'SELECT metadata FROM remote_agent_messages WHERE id = $1',
+          [first]
+        )
+      ).rows[0]?.metadata
+    );
+    expect(record?.lastActivityAt).toBe(new Date(31_000).toISOString());
+    await inbox.close();
+  });
+
   test('lastActivityAt moves with the stream, at most every 30 s', async () => {
     let now = 0;
     const inbox = open(() => now);

@@ -131,6 +131,8 @@ describe('turn record', () => {
       state: 'running',
       startedAt: new Date(1_000).toISOString(),
       lastActivityAt: new Date(1_000).toISOString(),
+      // The process that runs it: a start never takes its own turns for cut off.
+      bootId: store.CURRENT_BOOT_ID,
     });
     expect(await store.finishTurnRecord(b, 'turn-a', 'answered')).toBe(true);
     expect(store.readTurn(await metadataOf(b))?.state).toBe('answered');

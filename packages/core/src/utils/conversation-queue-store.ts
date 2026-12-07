@@ -19,7 +19,14 @@
  * `delivery` and `turn` are separate top-level keys: the dialect's top-level merge writes
  * one without touching the other.
  */
+import { randomUUID } from 'node:crypto';
 import { getDialect, pool } from '../db/connection';
+
+/**
+ * This process. A turn record names the process that runs it, so a start never takes for
+ * cut off a turn it runs itself (review of #46).
+ */
+export const CURRENT_BOOT_ID = randomUUID();
 
 export type DeliveryState = 'queued' | 'delivered' | 'merged' | 'unqueued';
 
@@ -39,6 +46,8 @@ export interface TurnRecord {
   lastActivityAt: string;
   /** Set once the engine continued this turn after a restart; it is never continued again. */
   continued?: true;
+  /** The process running it (`CURRENT_BOOT_ID` of that process). Absent on older records. */
+  bootId?: string;
 }
 
 export interface QueuedMessage {
@@ -117,7 +126,7 @@ export function readDelivery(metadata: unknown): MessageDelivery | undefined {
 export function readTurn(metadata: unknown): TurnRecord | undefined {
   const turn = parseMetadata(metadata).turn;
   if (!isRecord(turn)) return undefined;
-  const { id, state, startedAt, lastActivityAt, continued } = turn;
+  const { id, state, startedAt, lastActivityAt, continued, bootId } = turn;
   if (typeof id !== 'string' || !TURN_STATES.includes(state as TurnState)) return undefined;
   if (typeof startedAt !== 'string' || typeof lastActivityAt !== 'string') return undefined;
   return {
@@ -126,6 +135,7 @@ export function readTurn(metadata: unknown): TurnRecord | undefined {
     startedAt,
     lastActivityAt,
     ...(continued === true ? { continued: true } : {}),
+    ...(typeof bootId === 'string' ? { bootId } : {}),
   };
 }
 
@@ -217,6 +227,28 @@ export function confirmDelivered(messageId: string, turnId: string): Promise<boo
   );
 }
 
+/**
+ * After a restart cut turn `turnId` off: the messages it was handed mid-turn and never
+ * confirmed reading go back to the queue. The message that started the turn
+ * (`recordMessageId`) is the turn's own input and stays.
+ */
+export async function returnUnconfirmedDeliveries(
+  conversationDbId: string,
+  turnId: string,
+  recordMessageId: string
+): Promise<number> {
+  const dialect = getDialect();
+  const result = await pool.query(
+    `UPDATE remote_agent_messages SET metadata = ${dialect.jsonMerge('metadata', 1)}
+     WHERE conversation_id = $2 AND role = 'user' AND id <> $4
+       AND ${deliveryState()} = 'delivered'
+       AND ${dialect.jsonText('metadata', 'delivery.turnId')} = $3
+       AND ${dialect.jsonText('metadata', 'delivery.confirmed')} IS NULL`,
+    [JSON.stringify({ delivery: { state: 'queued' } }), conversationDbId, turnId, recordMessageId]
+  );
+  return result.rowCount;
+}
+
 export type UnqueueResult = 'unqueued' | 'not_queued' | 'not_found';
 
 /** Take back a message the agent does not have yet. */
@@ -268,13 +300,15 @@ function iso(ms: number): string {
 export async function startTurnRecord(
   messageId: string,
   turnId: string,
-  nowMs: number
+  nowMs: number,
+  bootId: string = CURRENT_BOOT_ID
 ): Promise<TurnRecord> {
   const record: TurnRecord = {
     id: turnId,
     state: 'running',
     startedAt: iso(nowMs),
     lastActivityAt: iso(nowMs),
+    bootId,
   };
   await patchMessage(messageId, { turn: record }, '1 = 1');
   return record;
@@ -344,12 +378,14 @@ export function markTurnContinued(
 export function resumeTurnRecord(
   messageId: string,
   turnId: string,
-  nowMs: number
+  nowMs: number,
+  bootId: string = CURRENT_BOOT_ID
 ): Promise<boolean> {
   return rewriteTurn(messageId, turnId, 'continued', record => ({
     ...record,
     state: 'running',
     lastActivityAt: iso(nowMs),
+    bootId,
   }));
 }
 

@@ -291,8 +291,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     ? null
     : await startTelegramAdapter(adapterContext, web.adapter);
   // ChessWin (chesswin-factory#46): continue the chat turns the restart cut off, drain the
-  // queues. After Telegram, so a Telegram chat's answers reach the phone.
-  await startChatTurnRecovery(web.adapter, lockManager, () => telegram);
+  // queues. After Telegram, so a Telegram chat's answers reach the phone; in the background,
+  // because it pushes branches and may wait on another process (it never throws).
+  void startChatTurnRecovery(web.adapter, lockManager, () => telegram);
 
   // Web background runs execute against a hidden worker conversation but deliver
   // to their visible parent; other runs use their owning conversation directly.

@@ -41,8 +41,17 @@ interface Ran {
   turnId: string;
 }
 
+let boots = 0;
+
 /** One server start: what it continued, drained and said, with the turns run to the end. */
-async function restart(options: { crashDuringContinuation?: boolean } = {}): Promise<{
+async function restart(
+  options: {
+    crashDuringContinuation?: boolean;
+    bootId?: string;
+    /** What another process does while this start waits to see whether a turn is alive. */
+    whileWaiting?: () => Promise<void>;
+  } = {}
+): Promise<{
   order: string[];
   notices: string[];
   runs: Ran[];
@@ -51,9 +60,15 @@ async function restart(options: { crashDuringContinuation?: boolean } = {}): Pro
   const notices: string[] = [];
   const runs: Ran[] = [];
   const turns: (() => Promise<unknown>)[] = [];
+  boots += 1;
   await recoverChatTurns({
     now: () => NOW,
     maxAgeMs: 6 * HOUR,
+    bootId: options.bootId ?? `boot-${String(boots)}`,
+    sleep: async ms => {
+      order.push(`wait:${String(ms)}`);
+      await options.whileWaiting?.();
+    },
     pushChatBranch: async turn => {
       order.push(`push:${turn.conversationDbId}`);
     },
@@ -110,12 +125,20 @@ async function recordOf(id: string): Promise<TurnRecord | undefined> {
 }
 
 /** A turn the previous process was running when it stopped, last alive `ago` before NOW. */
-async function cutTurn(ago: number): Promise<string> {
+async function cutTurn(ago: number, bootId = 'boot-old'): Promise<string> {
   const row = await addMessage('conv-1', 'user', 'task A', {
     delivery: { state: 'delivered', turnId: 'turn-a' },
   });
-  await store.startTurnRecord(row.id, 'turn-a', NOW - ago);
+  await store.startTurnRecord(row.id, 'turn-a', NOW - ago, bootId);
   return row.id;
+}
+
+async function deliveryOf(id: string): Promise<unknown> {
+  const result = await db.query<{ metadata: string }>(
+    'SELECT metadata FROM remote_agent_messages WHERE id = $1',
+    [id]
+  );
+  return store.readDelivery(result.rows[0]?.metadata);
 }
 
 async function queued(content: string): Promise<string> {
@@ -178,7 +201,8 @@ describe('Давнее прерывание', () => {
     const a = await cutTurn(7 * HOUR);
     await queued('message-B');
     const { order, notices, runs } = await restart();
-    expect(order).toEqual(['push:conv-1', 'drain:conv-1']);
+    // Not continued, so its branch is not pushed at start: #45 pushes it after its next turn.
+    expect(order).toEqual(['drain:conv-1']);
     expect(notices).toEqual([TURN_INTERRUPTED_NOTICE]);
     expect((await recordOf(a))?.state).toBe('interrupted');
     expect(runs.map(r => r.message)).toEqual(['message-B']);
@@ -212,6 +236,53 @@ describe('Перезапуск с очередью', () => {
     const { order, runs } = await restart();
     expect(order).toEqual(['push:conv-1', 'continue:turn-a', 'drain:conv-1']);
     expect(runs.map(r => r.message)).toEqual([TURN_CONTINUE_NOTE, 'message-B']);
+  });
+});
+
+describe('Ревью #46: перезапуск не теряет и не перехватывает', () => {
+  test('a message delivered mid-turn and never confirmed goes back to the queue', async () => {
+    await cutTurn(7 * HOUR);
+    const b = (
+      await addMessage('conv-1', 'user', 'message-B', {
+        delivery: { state: 'delivered', turnId: 'turn-a' },
+      })
+    ).id;
+    const c = (
+      await addMessage('conv-1', 'user', 'message-C', {
+        delivery: { state: 'delivered', turnId: 'turn-a', confirmed: true },
+      })
+    ).id;
+    const { runs } = await restart();
+    expect(runs.map(r => r.message)).toEqual(['message-B']);
+    expect(await deliveryOf(b)).toEqual({ state: 'merged', turnId: 'turn-drain' });
+    expect(await deliveryOf(c)).toEqual({ state: 'delivered', turnId: 'turn-a', confirmed: true });
+  });
+
+  test('a turn this process runs is not cut off', async () => {
+    const a = await cutTurn(HOUR, 'boot-here');
+    const { order, runs } = await restart({ bootId: 'boot-here' });
+    expect(order).toEqual([]);
+    expect(runs).toEqual([]);
+    expect((await recordOf(a))?.state).toBe('running');
+  });
+
+  test('another process alive a moment ago: wait, and leave it alone if it is still alive', async () => {
+    const a = await cutTurn(10_000, 'boot-other');
+    const { order, runs } = await restart({
+      whileWaiting: async () => {
+        await store.touchTurnRecord(a, 'turn-a', NOW + 30_000);
+      },
+    });
+    expect(order).toEqual(['wait:90000']);
+    expect(runs).toEqual([]);
+    expect((await recordOf(a))?.state).toBe('running');
+  });
+
+  test('another process alive a moment ago and silent since: its turn was cut off', async () => {
+    await cutTurn(10_000, 'boot-other');
+    const { order, runs } = await restart();
+    expect(order).toEqual(['wait:90000', 'push:conv-1', 'continue:turn-a']);
+    expect(runs).toEqual([{ message: TURN_CONTINUE_NOTE, turnId: 'turn-a' }]);
   });
 });
 

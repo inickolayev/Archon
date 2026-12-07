@@ -78,7 +78,8 @@ describe('recoverChatTurnsAtStart', () => {
     const a = await addMessage('conv-tg', 'user', 'task A', {
       delivery: { state: 'delivered', turnId: 'turn-a' },
     });
-    await store.startTurnRecord(a.id, 'turn-a', Date.now() - 60_000);
+    // Started by the process before this one, ten minutes ago.
+    await store.startTurnRecord(a.id, 'turn-a', Date.now() - 600_000, 'boot-before');
     await recoverChatTurnsAtStart({ dispatch, getTelegramAdapter: () => telegram });
     expect(dispatched).toEqual([
       {
