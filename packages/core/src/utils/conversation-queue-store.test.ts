@@ -186,3 +186,39 @@ describe('turn record', () => {
     });
   });
 });
+
+describe('the startup scans use an index (review #46)', () => {
+  /** The SQL a store call sends, and SQLite's plan for it. */
+  async function planOf(call: () => Promise<unknown>): Promise<string> {
+    const sent: { sql: string; params: unknown[] }[] = [];
+    const query = db.query.bind(db);
+    db.query = (async (sql: string, params: unknown[] = []) => {
+      sent.push({ sql, params });
+      return query(sql, params);
+    }) as typeof db.query;
+    try {
+      await call();
+    } finally {
+      db.query = query;
+    }
+    const first = sent[0];
+    if (first === undefined) throw new Error('no query sent');
+    // The adapter reads rows only for SELECT; the plan is asked of its bun:sqlite handle.
+    const raw = (db as unknown as { db: import('bun:sqlite').Database }).db;
+    const sql = first.sql.replace(/\$\d+/g, '?');
+    const plan = raw
+      .query<{ detail: string }, never[]>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...(first.params as never[]));
+    return plan.map(row => row.detail).join('\n');
+  }
+
+  test('conversations with queued messages: no full scan of the messages', async () => {
+    const plan = await planOf(() => store.listConversationsWithQueued());
+    expect(plan).toContain('idx_messages_chat_queued');
+  });
+
+  test('cut-off turns: no full scan of the messages', async () => {
+    const plan = await planOf(() => store.listCutOffTurns());
+    expect(plan).toContain('idx_messages_chat_turn_open');
+  });
+});
