@@ -6,6 +6,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { setLogLevel } from '@archon/paths';
 import { registerBuiltinProviders } from '@archon/providers/in-process';
+import type { SendQueryOptions } from '@archon/providers/types';
 
 setLogLevel('silent');
 
@@ -156,13 +157,13 @@ describe('the effort on the request', () => {
   });
 
   test('a provider with reasoning control gets the chosen effort over the preset', async () => {
-    const options = { nodeConfig: { effort: 'low' } };
+    const options: SendQueryOptions = { nodeConfig: { effort: 'low' } };
     turnModel.applyTurnEffort('claude', 'high', options);
     expect(options.nodeConfig).toEqual({ effort: 'high' });
   });
 
   test('a rung the provider does not take leaves the request on its default', async () => {
-    const options = {};
+    const options: SendQueryOptions = {};
     turnModel.applyTurnEffort('no-such-provider', 'max', options);
     expect(options).toEqual({});
   });
