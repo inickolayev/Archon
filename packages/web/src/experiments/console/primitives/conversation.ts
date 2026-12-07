@@ -3,7 +3,13 @@ import { relativeTime } from '../lib/format';
 
 type RawConversation = Pick<
   components['schemas']['Conversation'],
-  'id' | 'platform_conversation_id' | 'platform_type' | 'title' | 'last_activity_at' | 'user_id'
+  | 'id'
+  | 'platform_conversation_id'
+  | 'platform_type'
+  | 'title'
+  | 'last_activity_at'
+  | 'user_id'
+  | 'codebase_id'
 >;
 
 /** Conversation summary primitive. Normalized from the server conversation row. */
@@ -18,6 +24,8 @@ export interface ConversationSummary {
   lastActivityAt: RawConversation['last_activity_at'];
   /** Archon user that owns it — who the chat belongs to. */
   userId: RawConversation['user_id'];
+  /** The project the chat belongs to; null for a chat of no project (chesswin-factory#48). */
+  codebaseId: RawConversation['codebase_id'];
 }
 
 export function toConversationSummary(raw: RawConversation): ConversationSummary {
@@ -27,6 +35,7 @@ export function toConversationSummary(raw: RawConversation): ConversationSummary
     platformType: raw.platform_type,
     lastActivityAt: raw.last_activity_at,
     userId: raw.user_id,
+    codebaseId: raw.codebase_id,
   };
 }
 

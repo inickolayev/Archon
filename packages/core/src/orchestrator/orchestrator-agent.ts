@@ -79,6 +79,14 @@ import {
 } from './project-commands';
 import * as messageDb from '../db/messages';
 import {
+  answerCapabilityCommand,
+  findSessionCommand,
+  rememberTurnCapabilities,
+  type CapabilityTarget,
+} from '../chat-capabilities/service';
+import { DETERMINISTIC_COMMANDS } from '../chat-capabilities/engine-commands';
+import { commandFirstPrompt } from '../chat-capabilities/slash-route';
+import {
   continueResolvedGateRun,
   dispatchOrchestratorWorkflow,
   handleWorkflowRunCommand,
@@ -253,14 +261,15 @@ export async function handleMessage(
     const workflowContext = await loadWorkflowResultContext(conversation, conversationId);
     const pausedGateContext = await loadPausedGateContext(platform, conversation, conversationId);
 
-    const fullPrompt = buildFullPrompt(
-      message,
-      issueContext,
-      threadContext,
-      attachedFiles,
-      workflowContext,
-      pausedGateContext
-    );
+    const promptFor = (text: string): string =>
+      buildFullPrompt(
+        text,
+        issueContext,
+        threadContext,
+        attachedFiles,
+        workflowContext,
+        pausedGateContext
+      );
     // ChessWin: a chat of a git project works on its own branch (chesswin-factory#45).
     conversation = await ensureChatBranch(conversation, codebases);
     branchTurn = conversation;
@@ -311,6 +320,30 @@ export async function handleMessage(
     if (context.chatTurn !== undefined && caps.turnMessages === true) {
       requestOptions.turnMessages = context.chatTurn.inbox.attach();
     }
+
+    // ChessWin (chesswin-factory#48): the turn reports what its session offers, and
+    // `/<skill of this chat> <args>` reaches the runtime unwrapped so it runs the skill.
+    // Any other `/…` (a typo, a path) stays a plain turn, wrapped as before.
+    const capabilityTarget: CapabilityTarget = {
+      cwd,
+      provider: providerKey,
+      userId: userId ?? conversation.user_id ?? undefined,
+      request: {
+        assistantConfig: requestOptions.assistantConfig,
+        env: requestOptions.env,
+        protectedEnvKeys: requestOptions.protectedEnvKeys,
+        userCredentialEnvKeys: requestOptions.userCredentialEnvKeys,
+      },
+    };
+    requestOptions.onSessionCapabilities = rememberTurnCapabilities(capabilityTarget);
+    const sessionCommand =
+      parsed !== undefined ? await findSessionCommand(trimmedMessage, capabilityTarget) : undefined;
+    const fullPrompt =
+      sessionCommand !== undefined
+        ? commandFirstPrompt(trimmedMessage, promptFor, text =>
+            buildFullPrompt(text, undefined, undefined)
+          )
+        : promptFor(message);
 
     // 5. Send to AI provider
     const aiClient = getAgentProvider(providerKey);
@@ -624,26 +657,14 @@ async function handleDeterministicCommand(
   if (!parsed) return false;
   const { command } = parsed;
   if (await handleTelegramCommand(platform, conversationId, message, parsed)) return true;
-  const deterministicCommands = [
-    'help',
-    'status',
-    'reset',
-    'workflow',
-    'register-project',
-    'update-project',
-    'remove-project',
-    'setproject',
-    'commands',
-    'init',
-    'worktree',
-    // ChessWin: the chat's working branch (chesswin-factory#45).
-    'branch',
-    // ChessWin: the chat's model tier and effort (chesswin-factory#46).
-    'model',
-  ];
-
-  if (!deterministicCommands.includes(command)) return false;
+  if (!DETERMINISTIC_COMMANDS.includes(command)) return false;
   getLog().debug({ command, conversationId }, 'deterministic_command');
+  if (command === 'skill' || command === 'mcp') {
+    const userId = actor.kind === 'user' ? actor.userId : undefined;
+    const reply = await answerCapabilityCommand(command, parsed.args, conversation, userId);
+    await platform.sendMessage(conversationId, reply);
+    return true;
+  }
   if (command === 'model') {
     await platform.sendMessage(
       conversationId,

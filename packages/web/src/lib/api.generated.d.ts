@@ -1750,6 +1750,236 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/conversations/{id}/commands': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** A chat's slash commands and skills, with where each comes from */
+    get: {
+      parameters: {
+        query?: {
+          /** @description Ask the session again instead of answering from the 5-minute cache */
+          refresh?: '1' | 'true';
+        };
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description OK */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['ChatCommandsResponse'];
+          };
+        };
+        /** @description Authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description The session could not be read */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Identity backend unavailable */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/chat-commands': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** The slash commands and skills a new chat of a project (or of no project) would have */
+    get: {
+      parameters: {
+        query?: {
+          codebaseId?: string;
+          /** @description Ask the session again instead of answering from the 5-minute cache */
+          refresh?: '1' | 'true';
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description OK */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['ChatCommandsResponse'];
+          };
+        };
+        /** @description Authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Project not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description The session could not be read */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Identity backend unavailable */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/mcp-servers': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** MCP servers of the factory and, when named, of a project or a chat */
+    get: {
+      parameters: {
+        query?: {
+          codebaseId?: string;
+          conversationId?: string;
+          /** @description Ask the session again instead of answering from the 5-minute cache */
+          refresh?: '1' | 'true';
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description OK */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['McpServersResponse'];
+          };
+        };
+        /** @description Authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description The session could not be read */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Identity backend unavailable */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/conversations/{id}/messages': {
     parameters: {
       query?: never;
@@ -7435,6 +7665,49 @@ export interface components {
     };
     StopTurnResponse: {
       stopped: boolean;
+    };
+    ChatCommandsResponse: {
+      cwd: string;
+      provider: string;
+      described: boolean;
+      /** Format: date-time */
+      checkedAt: string | null;
+      commands: components['schemas']['ChatCommand'][];
+    };
+    ChatCommand: {
+      name: string;
+      description: string;
+      argumentHint: string;
+      /** @enum {string} */
+      source: 'engine' | 'project' | 'factory' | 'plugin' | 'builtin';
+    };
+    McpServersResponse: {
+      factory: components['schemas']['McpServerGroup'];
+      project: {
+        cwd: string;
+        provider: string;
+        described: boolean;
+        /** Format: date-time */
+        checkedAt: string | null;
+        servers: components['schemas']['ChatMcpServer'][];
+      } | null;
+    };
+    McpServerGroup: {
+      cwd: string;
+      provider: string;
+      described: boolean;
+      /** Format: date-time */
+      checkedAt: string | null;
+      servers: components['schemas']['ChatMcpServer'][];
+    };
+    ChatMcpServer: {
+      name: string;
+      /** @enum {string} */
+      scope: 'project' | 'factory' | 'builtin';
+      /** @enum {string} */
+      status: 'connected' | 'failed' | 'needs_auth' | 'pending' | 'disabled';
+      error?: string;
+      toolCount: number;
     };
     MessageListResponse: components['schemas']['Message'][];
     Message: {

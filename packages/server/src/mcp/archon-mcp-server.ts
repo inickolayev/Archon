@@ -3,6 +3,7 @@ import type { ApiCall } from './api-client';
 import { registerChatTools, type ChatToolDeps } from './chat-tools';
 import { registerChatTurnTools } from './chat-turn-tools';
 import { registerRunTools } from './run-tools';
+import { registerCapabilityTools } from './capability-tools';
 
 /**
  * The factory's MCP surface. A server is built per request (the endpoint is
@@ -15,5 +16,6 @@ export function createArchonMcpServer(call: ApiCall, deps: ChatToolDeps = {}): M
   // ChessWin (chesswin-factory#46): a chat's turn and queue.
   registerChatTurnTools(server, call);
   registerRunTools(server, call, deps);
+  registerCapabilityTools(server, call);
   return server;
 }

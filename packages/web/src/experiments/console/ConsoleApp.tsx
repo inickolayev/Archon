@@ -22,6 +22,7 @@ import { SettingsPage } from './routes/SettingsPage';
 import { ProfilePage } from './routes/ProfilePage';
 import { LinkTelegramPage } from './routes/LinkTelegramPage';
 import { FactoryHome, HowItWorksPage } from './factory/how-it-works/HowItWorksPage';
+import { McpServersPage } from './factory/mcp/McpServersPage';
 import { invalidate } from './store/cache';
 import { K } from './store/keys';
 import { useKeymap, type Binding } from './lib/keymap';
@@ -134,6 +135,11 @@ export function ConsoleApp(): ReactElement {
             <Route path="_preview" element={<PreviewPage />} />
             <Route path="r/:runId" element={<RunDetailPage />} />
             <Route path="factory" element={<FactoryHome />} />
+            {/* ChessWin (chesswin-factory#48): the MCP servers a chat connects. */}
+            <Route path="factory/mcp" element={<McpServersPage />} />
+            {/* ChessWin (chesswin-factory#48): All chats — every chat, outside any project. */}
+            <Route path="chat" element={<ChatPage />} />
+            <Route path="chat/:conversationId" element={<ChatPage />} />
             <Route path="factory/:pack" element={<Navigate to="how-it-works" replace />} />
             <Route path="factory/:pack/how-it-works" element={<HowItWorksPage />} />
             <Route path="*" element={<Navigate to="/console" replace />} />

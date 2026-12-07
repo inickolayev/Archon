@@ -8,9 +8,12 @@ import {
   PenTool,
   UserRound,
   LogOut,
+  Plug,
   type LucideIcon,
 } from 'lucide-react';
 import { ProjectRow } from './ProjectRow';
+import { AllChatsRail, RailModeSwitch } from './AllChatsRail';
+import { readRailMode, type RailMode } from '../lib/all-chats';
 import { EnvVarsDialog } from './EnvVarsDialog';
 import { useEntity, invalidate, clearAll } from '../store/cache';
 import { K } from '../store/keys';
@@ -232,6 +235,9 @@ export function ProjectRail({ onAddProject }: ProjectRailProps): ReactElement {
   const [query, setQuery] = useState('');
   const [width, setWidth] = useState<number>(readRailWidth);
   const [resizing, setResizing] = useState(false);
+  // ChessWin (chesswin-factory#48): Projects or All chats, kept across reloads.
+  const [mode, setMode] = useState<RailMode>(readRailMode);
+  const chatsMode = mode === 'chats';
   const widthRef = useRef(width);
   widthRef.current = width;
 
@@ -332,7 +338,8 @@ export function ProjectRail({ onAddProject }: ProjectRailProps): ReactElement {
             console
           </span>
         </div>
-        <div className="flex items-center gap-2 px-1 pb-3">
+        <RailModeSwitch mode={mode} onChange={setMode} />
+        <div hidden={chatsMode} className="flex items-center gap-2 px-1 pb-3">
           <span className="font-mono text-console-11 font-bold uppercase tracking-console-label text-text-tertiary">
             Projects
           </span>
@@ -341,6 +348,7 @@ export function ProjectRail({ onAddProject }: ProjectRailProps): ReactElement {
           </span>
         </div>
         <div
+          hidden={chatsMode}
           className="flex h-8.5 items-center gap-2 rounded-lg border bg-surface px-2.5 text-text-tertiary transition-colors focus-within:text-text-secondary"
           style={{ borderColor: 'var(--border)' }}
         >
@@ -376,7 +384,7 @@ export function ProjectRail({ onAddProject }: ProjectRailProps): ReactElement {
       </div>
 
       {/* ALL scope */}
-      <div className="px-2.5">
+      <div hidden={chatsMode} className="px-2.5">
         <button
           type="button"
           onClick={() => {
@@ -402,7 +410,11 @@ export function ProjectRail({ onAddProject }: ProjectRailProps): ReactElement {
       </div>
 
       {/* Grouped project list */}
-      <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 pb-3 pt-1">
+      {chatsMode ? <AllChatsRail /> : null}
+      <div
+        hidden={chatsMode}
+        className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 pb-3 pt-1"
+      >
         {error !== undefined ? (
           <span
             title={error.message}
@@ -479,6 +491,8 @@ export function ProjectRail({ onAddProject }: ProjectRailProps): ReactElement {
         {(projects ?? []).some(project => project.itemPacks.length > 0) ? (
           <RailNavLink to="/console/factory" icon={Factory} label="Factory" />
         ) : null}
+        {/* ChessWin (chesswin-factory#48): the MCP servers chats connect. */}
+        <RailNavLink to="/console/factory/mcp" icon={Plug} label="MCP servers" />
         <RailNavLink
           to="/console/settings"
           icon={Settings}

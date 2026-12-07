@@ -45,6 +45,8 @@ export const HOST_ONLY_REQUEST_KEYS = [
   'onAdmission',
   // Crosses the wire as `_archon/turn_message` notifications, one per text.
   'turnMessages',
+  // A host callback; only an in-process provider with `describeSession` calls it (chesswin-factory#48).
+  'onSessionCapabilities',
 ] as const satisfies readonly (keyof SendQueryOptions)[];
 const configSchema = z.record(z.string(), z.json());
 export const nativeToolSpecSchema = z.object({
