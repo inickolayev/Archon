@@ -20,7 +20,7 @@
     "./workflows/*": "./src/workflows/*.ts",
     "./isolation-store": "./src/db/isolation-environments.ts",
     "./handlers": "./src/handlers/command-handler.ts",
-    "./chat-capabilities": "./src/chat-capabilities/api.ts",
+    "./chat-capabilities": "./src/chat-capabilities/index.ts",
     "./config": "./src/config/index.ts",
     "./config/run-config-handoff": "./src/config/run-config-handoff.ts",
     "./messaging/*": "./src/messaging/*.ts",

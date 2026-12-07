@@ -209,6 +209,28 @@ mock.module('@archon/paths', () => ({
 
 mockAllWorkflowModules();
 
+// ChessWin (chesswin-factory#48): reading a chat's commands starts its session, so a
+// refused caller must never reach it.
+const mockDescribeTarget = mock(async () => ({
+  cwd: '/tmp/.archon/workspaces',
+  provider: 'claude',
+  described: true,
+  checkedAt: null,
+  commands: [],
+  mcpServers: [],
+}));
+const capabilityTarget = async () => ({
+  cwd: '/tmp/.archon/workspaces',
+  provider: 'claude',
+  userId: undefined,
+  request: {},
+});
+mock.module('@archon/core/chat-capabilities', () => ({
+  chatTarget: mock(capabilityTarget),
+  projectTarget: mock(capabilityTarget),
+  describeTarget: mockDescribeTarget,
+}));
+
 mock.module('@archon/git', () => ({
   removeWorktree: mock(async () => {}),
   toRepoPath: (p: string) => p,
@@ -332,6 +354,14 @@ const INGRESSES: readonly Ingress[] = [
     effects: () => [],
   },
   {
+    name: 'commands',
+    operation: 'get /api/conversations/{id}/commands',
+    access: 'read',
+    call: (app, user) =>
+      app.request(`/api/conversations/${PLATFORM_ID}/commands`, { headers: headersFor(user) }),
+    effects: () => [mockDescribeTarget],
+  },
+  {
     name: 'rename',
     operation: 'patch /api/conversations/{id}',
     access: 'write',
@@ -436,6 +466,7 @@ function clearEffects(): void {
     mockGetOrCreateConversation,
     mockIsRunTranscriptConversation,
     mockCancel,
+    mockDescribeTarget,
   ]) {
     m.mockClear();
   }

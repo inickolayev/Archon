@@ -48,6 +48,7 @@ import { registerAuthRoutes } from './api.auth';
 import { registerCodebaseEnvironmentRoute, registerCodebaseRoutes } from './api.codebases';
 import { registerConfigRoutes } from './api.config';
 import { registerConversationRoutes } from './api.conversations';
+import { registerCapabilityRoutes } from './api.capabilities';
 import { registerConversationProcessingRoute } from './api.conversation-processing';
 import { deliveredRunFrom, registerForgeRoutes } from './api.forge';
 import { forgeAnswerFile } from './forge-answer-file';
@@ -166,6 +167,7 @@ export function registerApiRoutes(
   registerProviderKeyRoutes(app);
   registerUserAiPrefsRoutes(app);
   registerConversationRoutes(app, { webAdapter, dispatchToOrchestrator });
+  registerCapabilityRoutes(app);
   registerMessageRoutes(app, { webAdapter, dispatchToOrchestrator, lockManager });
   registerCodebaseRoutes(app, registration);
 

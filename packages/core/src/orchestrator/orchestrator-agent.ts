@@ -77,12 +77,12 @@ import {
 import * as messageDb from '../db/messages';
 import {
   answerCapabilityCommand,
-  commandFirstPrompt,
-  DETERMINISTIC_COMMANDS,
   findSessionCommand,
   rememberTurnCapabilities,
   type CapabilityTarget,
-} from '../chat-capabilities';
+} from '../chat-capabilities/service';
+import { DETERMINISTIC_COMMANDS } from '../chat-capabilities/engine-commands';
+import { commandFirstPrompt } from '../chat-capabilities/slash-route';
 import {
   continueResolvedGateRun,
   dispatchOrchestratorWorkflow,

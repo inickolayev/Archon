@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ApiCall } from './api-client';
 import { registerChatTools, type ChatToolDeps } from './chat-tools';
 import { registerRunTools } from './run-tools';
+import { registerCapabilityTools } from './capability-tools';
 
 /**
  * The factory's MCP surface. A server is built per request (the endpoint is
@@ -12,5 +13,6 @@ export function createArchonMcpServer(call: ApiCall, deps: ChatToolDeps = {}): M
   const server = new McpServer({ name: 'archon', version: '1.0.0' });
   registerChatTools(server, call, deps);
   registerRunTools(server, call, deps);
+  registerCapabilityTools(server, call);
   return server;
 }
