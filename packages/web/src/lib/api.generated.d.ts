@@ -2016,7 +2016,7 @@ export interface paths {
     };
     /**
      * Whether the chat is answering, and how many messages wait
-     * @description `answering` while a turn of the chat runs, with the id a stop names; `queued` counts the messages the agent has not taken yet. A message sent while the chat answers reaches the running turn at its next step, or one next turn.
+     * @description `answering` while a turn of the chat runs, with the id a stop names; `queued` counts the messages the agent has not taken yet. A message sent while the chat answers reaches the running turn at its next step, or one next turn. `turnModel` is the chat model choice, absent while the chat runs the personal default.
      */
     get: {
       parameters: {
@@ -7495,6 +7495,12 @@ export interface components {
       state: 'answering' | 'idle';
       turnId?: string;
       queued: number;
+      turnModel?: {
+        /** @enum {string} */
+        tier?: 'small' | 'medium' | 'large';
+        /** @enum {string} */
+        effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+      };
     };
     UnqueueMessageResponse: {
       messageId: string;

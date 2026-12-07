@@ -31,6 +31,7 @@ export {
 export { finishChatBranchTurn } from '../conversations/chat-branch-turn';
 export type { ConversationRef, RunningTurn } from './conversation-queue-store';
 export {
+  readTurnModel,
   rememberTurnModel,
   TURN_EFFORTS,
   TURN_MODEL_ALLOWED,

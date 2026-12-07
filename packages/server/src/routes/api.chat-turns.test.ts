@@ -123,6 +123,17 @@ describe('GET /api/conversations/{id}/turn', () => {
   test('an unknown chat is not found', async () => {
     expect((await app.request('/api/conversations/web-404/turn')).status).toBe(404);
   });
+
+  test('the chat model choice comes along, so the console shows what is set', async () => {
+    const { rememberTurnModel } = await import('@archon/core/utils/chat-turns');
+    await rememberTurnModel('conv-2', { tier: 'small', effort: 'high' });
+    const res = await app.request('/api/conversations/web-2/turn');
+    expect(await res.json()).toEqual({
+      state: 'idle',
+      queued: 0,
+      turnModel: { tier: 'small', effort: 'high' },
+    });
+  });
 });
 
 describe('the tier and effort lists', () => {

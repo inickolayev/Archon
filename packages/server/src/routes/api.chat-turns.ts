@@ -7,7 +7,12 @@
  */
 import { type OpenAPIHono, createRoute } from '@hono/zod-openapi';
 import type { ConversationLockManager } from '@archon/core';
-import { countQueued, dropAttachments, unqueueMessage } from '@archon/core/utils/chat-turns';
+import {
+  countQueued,
+  dropAttachments,
+  readTurnModel,
+  unqueueMessage,
+} from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from '../adapters/web';
 import { authorizeConversation, authorizeDispatchConversation } from './api-request-auth';
 import { apiError, getLog, jsonError, openApiRouteRegistrar } from './api-route-kit';
@@ -54,7 +59,8 @@ const conversationTurnRoute = createRoute({
   description:
     '`answering` while a turn of the chat runs, with the id a stop names; `queued` counts the ' +
     'messages the agent has not taken yet. A message sent while the chat answers reaches the ' +
-    'running turn at its next step, or one next turn.',
+    'running turn at its next step, or one next turn. `turnModel` is the chat model choice, ' +
+    'absent while the chat runs the personal default.',
   request: { params: conversationIdParamsSchema },
   responses: {
     200: {
@@ -86,10 +92,17 @@ export function registerChatTurnRoutes(
       if ('error' in access) return access.error;
       const turn = lockManager.activeTurn(conversationId);
       const queued = await countQueued(access.conversation.id);
+      const turnModel = await readTurnModel(access.conversation.id);
+      const choice = turnModel === undefined ? {} : { turnModel };
       return c.json(
         turn === undefined
-          ? { state: 'idle' as const, queued }
-          : { state: 'answering' as const, turnId: turn.turnId, queued }
+          ? { state: 'idle' as const, queued, ...choice }
+          : {
+              state: 'answering' as const,
+              turnId: turn.turnId,
+              queued,
+              ...choice,
+            }
       );
     } catch (error) {
       getLog().error({ err: error, conversationId }, 'chat_turns.state_failed');

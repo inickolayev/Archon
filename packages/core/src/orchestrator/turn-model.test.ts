@@ -3,8 +3,9 @@
  * A chat's model tier and effort (chesswin-factory#46): what the chat remembers, how `/model`
  * reads, and which choice a turn runs with. A real in-memory SQLite stands behind the store.
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { setLogLevel } from '@archon/paths';
+import { registerBuiltinProviders } from '@archon/providers/in-process';
 
 setLogLevel('silent');
 
@@ -146,5 +147,23 @@ describe('/model', () => {
     expect(await turnModel.handleModelCommand('conv-1', [])).toContain('low');
     await turnModel.handleModelCommand('conv-1', ['default']);
     expect(await turnModel.readTurnModel('conv-1')).toBeUndefined();
+  });
+});
+
+describe('the effort on the request', () => {
+  beforeAll(() => {
+    registerBuiltinProviders();
+  });
+
+  test('a provider with reasoning control gets the chosen effort over the preset', async () => {
+    const options = { nodeConfig: { effort: 'low' } };
+    turnModel.applyTurnEffort('claude', 'high', options);
+    expect(options.nodeConfig).toEqual({ effort: 'high' });
+  });
+
+  test('a rung the provider does not take leaves the request on its default', async () => {
+    const options = {};
+    turnModel.applyTurnEffort('no-such-provider', 'max', options);
+    expect(options).toEqual({});
   });
 });

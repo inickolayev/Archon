@@ -8,6 +8,7 @@ import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent,
   type ReactElement,
+  type ReactNode,
 } from 'react';
 import {
   ACCEPTED_EXTENSIONS,
@@ -47,6 +48,13 @@ interface ChatComposerProps {
   canSendWithoutText?: boolean;
   /** Stops the reply in flight. While set and `disabled`, Stop takes Send's place. */
   onStop?: () => void;
+  /**
+   * ChessWin (chesswin-factory#46): the agent is answering. Typing stays open — what is sent
+   * now reaches the running turn at its next step — and Stop sits beside Send.
+   */
+  busy?: boolean;
+  /** ChessWin (chesswin-factory#46): drawn at the start of the hint row — the model pickers. */
+  footerStart?: ReactNode;
 }
 
 const MAX_HEIGHT = 200;
@@ -78,6 +86,8 @@ export function ChatComposer({
   onCancelQuote,
   canSendWithoutText = true,
   onStop,
+  busy = false,
+  footerStart,
 }: ChatComposerProps): ReactElement {
   const [value, setValue] = useState('');
   const [files, setFiles] = useState<Attachment[]>([]);
@@ -424,6 +434,18 @@ export function ChatComposer({
             className="min-h-0 flex-1 resize-none bg-transparent py-1.75 text-console-15 leading-[1.5] text-text-primary placeholder:text-text-tertiary focus:outline-none disabled:opacity-50"
             style={{ maxHeight: `${MAX_HEIGHT.toString()}px` }}
           />
+          {busy && !disabled && onStop !== undefined ? (
+            <button
+              type="button"
+              onClick={onStop}
+              aria-label="Stop response"
+              title="Stop response"
+              className="flex h-9 shrink-0 items-center justify-center rounded-lg border px-2.5 text-text-primary transition-colors hover:bg-[color:var(--surface-hover)] active:translate-y-px"
+              style={{ borderColor: 'var(--border-bright)' }}
+            >
+              <span aria-hidden className="inline-block h-2.5 w-2.5 rounded-sm bg-current" />
+            </button>
+          ) : null}
           {disabled && onStop !== undefined ? (
             <button
               type="button"
@@ -456,7 +478,7 @@ export function ChatComposer({
           )}
         </div>
         <div className="mt-2.25 flex items-center justify-between px-0.5 font-mono text-console-11 text-text-tertiary">
-          <span />
+          <span>{footerStart}</span>
           <span>
             <span
               className="mr-1 inline-flex items-center rounded border px-1.25 py-px font-mono text-console-11 text-text-secondary"

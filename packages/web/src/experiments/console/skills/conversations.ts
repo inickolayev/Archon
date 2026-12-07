@@ -1,6 +1,7 @@
 import type { paths } from '../../../lib/api.generated';
 import { requestJson, buildApiUrl, HttpError } from '../lib/http';
 import { toConversationSummary, type ConversationSummary } from '../primitives/conversation';
+import type { TurnModelChoice } from '../primitives/chat-turn';
 
 /**
  * Conversation verbs for the project-scoped agent chat.
@@ -22,6 +23,9 @@ import { toConversationSummary, type ConversationSummary } from '../primitives/c
  *     multipart when files are attached (mirrors startRun's multipart path).
  *   - cancelConversation: POST /api/conversations/:id/cancel. Stops the reply the
  *     turn id names while it is in flight; resolves false when it is not running.
+ *   - ChessWin (chesswin-factory#46): a message and a new chat may carry the chat's model
+ *     tier and effort (`choice`); getTurnState reads whether the chat answers, what waits and
+ *     the choice in force; unqueueMessage takes a waiting message back.
  */
 
 type CreateConversationResponse =
@@ -29,10 +33,15 @@ type CreateConversationResponse =
 
 export async function createConversation(
   projectId: string,
-  message?: string
+  message?: string,
+  choice: TurnModelChoice = {}
 ): Promise<CreateConversationResponse> {
   return requestJson('/api/conversations', 'post', {
-    body: message !== undefined ? { codebaseId: projectId, message } : { codebaseId: projectId },
+    body: {
+      codebaseId: projectId,
+      ...(message !== undefined ? { message } : {}),
+      ...choice,
+    },
   });
 }
 
@@ -50,7 +59,8 @@ type SendMessageJson =
 export async function sendMessage(
   conversationPlatformId: string,
   message: string,
-  files?: File[]
+  files?: File[],
+  choice: TurnModelChoice = {}
 ): Promise<string> {
   const params = { id: conversationPlatformId };
   const url = buildApiUrl('/api/conversations/{id}/message', 'post', { params });
@@ -58,14 +68,14 @@ export async function sendMessage(
   if (files === undefined || files.length === 0) {
     const res = await requestJson('/api/conversations/{id}/message', 'post', {
       params,
-      body: { message } satisfies SendMessageJson,
+      body: { message, ...choice } satisfies SendMessageJson,
     });
     return res.turnId;
   }
 
   // Multipart path: don't set Content-Type — the browser adds the boundary.
   const form = new FormData();
-  const fields = { message } satisfies SendMessageMultipart;
+  const fields = { message, ...choice } satisfies SendMessageMultipart;
   for (const [key, value] of Object.entries(fields)) {
     form.append(key, value);
   }
@@ -115,4 +125,26 @@ export async function cancelConversation(
     body: { turnId },
   });
   return res.cancelled;
+}
+
+type ConversationTurnState =
+  paths['/api/conversations/{id}/turn']['get']['responses'][200]['content']['application/json'];
+type UnqueueMessageResponse =
+  paths['/api/conversations/{id}/messages/{messageId}/delivery']['delete']['responses'][200]['content']['application/json'];
+
+/** Whether the chat answers, how many messages wait, and its model choice. */
+export async function getTurnState(conversationPlatformId: string): Promise<ConversationTurnState> {
+  return requestJson('/api/conversations/{id}/turn', 'get', {
+    params: { id: conversationPlatformId },
+  });
+}
+
+/** Take a waiting message back before the agent has it. */
+export async function unqueueMessage(
+  conversationPlatformId: string,
+  messageId: string
+): Promise<UnqueueMessageResponse> {
+  return requestJson('/api/conversations/{id}/messages/{messageId}/delivery', 'delete', {
+    params: { id: conversationPlatformId, messageId },
+  });
 }

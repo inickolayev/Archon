@@ -15,6 +15,7 @@ import {
 } from '../primitives/quoted-context';
 import { parseDictatedMessage } from '../primitives/dictation';
 import type { Message } from '../primitives/message';
+import { DeliveryLabel, TurnModelCaption } from './ChatTurnBits';
 
 interface MessageItemProps {
   message: Message;
@@ -40,6 +41,8 @@ interface MessageItemProps {
    * render) there is no reply affordance at all.
    */
   onReply?: (quote: MessageQuote) => void;
+  /** ChessWin (chesswin-factory#46): take a waiting message back out of the chat queue. */
+  onUnqueue?: (messageId: string) => void;
 }
 
 const ERROR_BLOCK = (msg: string): ReactElement => (
@@ -65,6 +68,7 @@ export function MessageItem({
   directory = EMPTY_DIRECTORY,
   conversationId,
   onReply,
+  onUnqueue,
 }: MessageItemProps): ReactElement {
   const kind = message.role;
   const author = authorLabel(directory, message.userId);
@@ -165,6 +169,18 @@ export function MessageItem({
           )}
         </div>
         {message.error !== null ? ERROR_BLOCK(message.error.message) : null}
+        {message.delivery != null ? (
+          <DeliveryLabel
+            delivery={message.delivery}
+            onUnqueue={
+              onUnqueue === undefined
+                ? undefined
+                : () => {
+                    onUnqueue(message.id);
+                  }
+            }
+          />
+        ) : null}
       </div>
     );
   }
@@ -232,6 +248,7 @@ export function MessageItem({
           </div>
         </div>
       </div>
+      {message.turnModel != null ? <TurnModelCaption turnModel={message.turnModel} /> : null}
       {openIndex !== -1 ? (
         <ImageLightbox
           images={images}

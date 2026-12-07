@@ -55,3 +55,19 @@ describe('ChatStream empty messages', () => {
     );
   });
 });
+
+// ChessWin (chesswin-factory#46): the server saves a restart notice as an answer in the chat.
+describe('ChatStream — after a server restart', () => {
+  test('«ход продолжен после перезапуска» is shown in the conversation, not hidden as chatter', () => {
+    const html = render(
+      [
+        message({
+          category: 'chat_turn_restart',
+          content: '↻ Ход продолжен после перезапуска сервера.',
+        }),
+      ],
+      false
+    );
+    expect(html).toContain('Ход продолжен после перезапуска сервера.');
+  });
+});

@@ -45,3 +45,20 @@ test('Stop takes the place of Send only while a reply is in flight', () => {
   const creating = renderToStaticMarkup(<ChatComposer onSend={noop} disabled />);
   expect(creating).not.toContain('Stop response');
 });
+
+// ChessWin (chesswin-factory#46): typing while the agent answers.
+test('Веб не блокирует ввод: while busy, Send and Stop are both there', () => {
+  const html = renderToStaticMarkup(
+    <ChatComposer onSend={noop} disabled={false} busy onStop={noop} />
+  );
+  expect(html).toContain('aria-label="Stop response"');
+  expect(html).toContain('Send');
+  expect(html).not.toContain('disabled=""><textarea');
+});
+
+test('the composer carries what is given for its footer (the model pickers)', () => {
+  const html = renderToStaticMarkup(
+    <ChatComposer onSend={noop} disabled={false} footerStart={<span>pickers-here</span>} />
+  );
+  expect(html).toContain('pickers-here');
+});

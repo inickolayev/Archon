@@ -175,6 +175,7 @@ mock.module('@archon/core/utils/chat-turns', () => ({
   ...realChatTurns,
   unqueueMessage: mockUnqueueMessage,
   countQueued: mockCountQueued,
+  readTurnModel: async (): Promise<undefined> => undefined,
   dropAttachments: async (): Promise<void> => undefined,
 }));
 
@@ -912,7 +913,9 @@ describe('route inventory', () => {
   test('every route naming a conversation is in the ownership matrix', async () => {
     const res = await makeApp().request('/api/openapi.json');
     expect(res.status).toBe(200);
-    const doc = (await res.json()) as { paths: Record<string, Record<string, unknown>> };
+    const doc = (await res.json()) as {
+      paths: Record<string, Record<string, unknown>>;
+    };
 
     const declared: string[] = [];
     for (const [path, ops] of Object.entries(doc.paths)) {
