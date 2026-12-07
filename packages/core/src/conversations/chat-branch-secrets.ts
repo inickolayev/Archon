@@ -14,10 +14,10 @@
  *   (`chat-branch-push.ts`); history is never rewritten.
  */
 import { randomUUID } from 'node:crypto';
-import { rename, writeFile } from 'node:fs/promises';
+import { rename, stat, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { loadWorktreeConfig } from '../workflows/worktree-setup';
-import { runGit, setUpstream } from './chat-branch-git';
+import { runGit, setUpstream, tryGit } from './chat-branch-git';
 
 /** Known secret files, in gitignore syntax. Matched without regard to case. */
 export const SECRET_PATTERNS: readonly string[] = [
@@ -42,14 +42,34 @@ const EXCLUDE_MARKER = '# Archon chat branch: never committed here (chesswin-fac
 /** The chat worktree's excludes file, in its own git directory (it goes with the worktree). */
 const EXCLUDES_FILE = 'chat-branch-exclude';
 
-/** The project's copied and linked paths, anchored at the worktree root, then the secret patterns. */
+/**
+ * The project's copied and linked paths, anchored at the worktree root, then the secret
+ * patterns. A copied directory is listed by the files it copies (the base tree's untracked
+ * files under it), not as a whole: a new file the agent writes there is work like any other.
+ * A linked path is one symlink in the worktree, so it stays whole.
+ */
 export async function wipExcludedPatterns(repo: string): Promise<string[]> {
   const config = await loadWorktreeConfig(repo);
-  const projectPaths = [...(config?.copyFiles ?? []), ...(config?.linkFiles ?? [])]
-    .map(projectRelative)
-    .filter((entry): entry is string => entry !== null)
-    .map(entry => `/${escapeGlob(entry)}`);
+  const copied = await Promise.all(
+    relativeEntries(config?.copyFiles).map(entry => copiedFiles(repo, entry))
+  );
+  const projectPaths = [...copied.flat(), ...relativeEntries(config?.linkFiles)].map(
+    entry => `/${escapeGlob(entry)}`
+  );
   return [...new Set([...projectPaths, ...SECRET_PATTERNS])];
+}
+
+function relativeEntries(entries: readonly string[] | undefined): string[] {
+  return (entries ?? []).map(projectRelative).filter((entry): entry is string => entry !== null);
+}
+
+/** What copying `entry` puts into a worktree: the entry itself, or a directory's untracked files. */
+async function copiedFiles(repo: string, entry: string): Promise<string[]> {
+  const info = await stat(join(repo, entry)).catch(() => null);
+  if (info === null || !info.isDirectory()) return [entry];
+  const listed = await tryGit(repo, ['ls-files', '-z', '--others', '--', `:(literal)${entry}`]);
+  if (!listed.ok) throw new Error(`copied files under ${entry}: ${listed.stderr}`);
+  return listed.stdout.split('\0').filter(path => path.length > 0);
 }
 
 /** A configured path as git names it from the worktree root (`./a/../b/` is `b`), or null. */

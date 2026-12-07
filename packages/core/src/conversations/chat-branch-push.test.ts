@@ -321,6 +321,33 @@ describe('secrets stay out of the WIP commit', () => {
   });
 });
 
+describe('a copied directory', () => {
+  test('only the files copied into it are kept out; new files there are work', async () => {
+    await setProjectWorktreeConfig(['conf', '.env']);
+    const other = await ensureChatBranch(await insertConversation(db, codebase.id, 'dir'), [
+      codebase,
+    ]);
+    const otherTree = other.cwd as string;
+    const otherBranch = autoChatBranchName(other.id);
+    expect(await readFile(join(otherTree, 'conf', 'local.json'), 'utf8')).toContain('local');
+    await writeFile(join(otherTree, 'conf', 'local.json'), '{"key":"changed"}\n');
+    await writeFile(join(otherTree, 'conf', 'new.json'), '{"setting":1}\n');
+
+    expect(await git(otherTree, 'status', '--porcelain', '--untracked-files=all')).toBe(
+      '?? conf/new.json'
+    );
+    const pushed = await pushChatBranch({
+      worktree: otherTree,
+      branch: otherBranch,
+      repo: project.repo,
+      turnId: 't1',
+    });
+
+    expect(pushed.wipCommit).toBeDefined();
+    expect(await git(otherTree, 'show', '--name-only', '--format=', 'HEAD')).toBe('conf/new.json');
+  });
+});
+
 describe('a secret in a commit never reaches origin', () => {
   test.each([
     ['a key the agent forced in', 'deploy.pem'],
