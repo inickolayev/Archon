@@ -211,6 +211,28 @@ const OURS: Record<string, string[]> = {
     'packages/web/src/experiments/console/primitives/chat-turn.ts',
     'packages/web/src/experiments/console/primitives/chat-turn.test.ts',
   ],
+  // A chat's agent creates, drives and stops other chats — in any project, two levels deep —
+  // with the external MCP's own tools, and hears when a child's turn ends (chesswin-factory#47).
+  'a chat can drive other chats': [
+    'packages/core/src/conversations/chat-delegation.ts',
+    'packages/core/src/conversations/chat-delegation.test.ts',
+    'packages/core/src/conversations/chat-delegation-turn.ts',
+    'packages/core/src/conversations/chat-delegation-turn.test.ts',
+    'packages/core/src/conversations/chat-parent.ts',
+    'packages/core/src/conversations/chat-parent.test.ts',
+    'packages/core/src/conversations/child-turn-notice.ts',
+    'packages/core/src/conversations/child-turn-notice.test.ts',
+    'packages/core/src/orchestrator/orchestrator-agent-chat-delegation.test.ts',
+    'packages/server/src/chat-delegation/acting-api-call.ts',
+    'packages/server/src/chat-delegation/notify-parent.ts',
+    'packages/server/src/chat-delegation/notify-parent.test.ts',
+    'packages/server/src/chat-delegation/operations.ts',
+    'packages/server/src/chat-delegation/operations.test.ts',
+    'packages/server/src/chat-delegation/sent-by-chat.ts',
+    'packages/server/src/mcp/archon-mcp-chat-delegation.test.ts',
+    'packages/server/src/routes/api-message-dispatch-delegation.test.ts',
+    'packages/server/src/routes/api.conversations-parent.test.ts',
+  ],
 };
 
 /**
@@ -358,6 +380,34 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
       'disabled={busy && activeConvId === null}',
     ],
     ['packages/web/src/experiments/console/skills/conversations.ts', 'unqueueMessage('],
+  ],
+  // Without these the files above survive and nothing calls them: a chat's turn gets no chat
+  // tools, no parent is stored or shown, and no parent hears its child (chesswin-factory#47).
+  'a chat can drive other chats (wiring)': [
+    ['migrations/000_combined.sql', 'ADD COLUMN IF NOT EXISTS parent_conversation_id'],
+    ['packages/core/src/db/adapters/sqlite.ts', 'parent_conversation_id'],
+    ['packages/core/src/db/adapters/sqlite-migrations.ts', 'parent_conversation_id'],
+    ['packages/core/src/db/conversations.ts', 'parentConversationId'],
+    ['packages/core/package.json', './conversations/chat-delegation'],
+    ['packages/core/src/types/index.ts', 'chatOperations?:'],
+    ['packages/core/src/orchestrator/orchestrator-agent.ts', 'chatDelegationTools('],
+    ['packages/core/src/orchestrator/turn-continuation.ts', 'deps.interrupted?.('],
+    ['packages/server/src/routes/api-message-dispatch.ts', 'notifyParentOfTurn('],
+    ['packages/server/src/routes/api-message-dispatch.ts', 'chatOperations: delegation.operations'],
+    ['packages/server/src/routes/api.ts', 'createChatOperations('],
+    ['packages/server/src/index.ts', 'api.chatDelegation'],
+    ['packages/server/src/chat-turn-recovery.ts', 'notifyParentOfTurn('],
+    ['packages/server/src/routes/api.messages.ts', 'sentByChatMetadata('],
+    ['packages/server/src/routes/api-request-auth.ts', 'actAsUserInProcess'],
+    ['packages/server/src/mcp/api-client.ts', 'string | Request'],
+    ['packages/server/src/mcp/chat-tools.ts', 'CHAT_TOOL_SPECS'],
+    ['packages/server/src/routes/schemas/conversation.schemas.ts', 'parent_conversation_id'],
+    ['packages/server/src/routes/api.conversations.ts', "c.req.query('parentId')"],
+    [
+      'packages/web/src/experiments/console/primitives/conversation.ts',
+      'export function parentMark',
+    ],
+    ['packages/web/src/experiments/console/components/ChatList.tsx', 'parentMark('],
   ],
 };
 
