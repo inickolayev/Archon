@@ -36,6 +36,7 @@ import {
 } from './api-route-kit';
 import { toApiMessage } from './api-serializers';
 import { sentByChatMetadata } from '../chat-delegation/sent-by-chat';
+import { releaseHeldMessages } from '@archon/core/conversations/chat-wakes';
 import {
   cancelConversationBodySchema,
   cancelConversationResponseSchema,
@@ -497,7 +498,10 @@ async function persistUserMessage(
   // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
   const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(extra) : extra;
   try {
-    return await messageDb.addMessage(conv.id, 'user', message, meta, userId);
+    const row = await messageDb.addMessage(conv.id, 'user', message, meta, userId);
+    // ChessWin (chesswin-factory#47): a person wrote — what the brake held is let in.
+    if (source === undefined) await releaseHeldMessages(conv.id);
+    return row;
   } catch (e: unknown) {
     getLog().error({ err: e, conversationId: conv.id }, 'message_persistence_failed');
     for (const file of savedFiles) {

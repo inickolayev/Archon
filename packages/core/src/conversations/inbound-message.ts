@@ -20,6 +20,7 @@
 import { createLogger } from '@archon/paths';
 import * as conversationDb from '../db/conversations';
 import * as messageDb from '../db/messages';
+import { releaseHeldMessages } from './chat-wakes';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -83,6 +84,8 @@ export async function persistInboundMessageRow(
       inbound.userId,
       inbound.sentAtMs === undefined ? undefined : { sentAtMs: inbound.sentAtMs }
     );
+    // ChessWin (chesswin-factory#47): a person wrote — what the brake held is let in.
+    await releaseHeldMessages(conversation.id);
     return { messageId: row.id, conversationDbId: conversation.id };
   } catch (e: unknown) {
     const err = e instanceof Error ? e : new Error(String(e));

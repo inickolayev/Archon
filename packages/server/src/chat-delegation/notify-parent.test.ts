@@ -23,7 +23,10 @@ mock.module('@archon/core/db/connection', () => ({
 const { setConversationParent } = await import('@archon/core/conversations/chat-parent');
 const { addMessage, listMessages } = await import('@archon/core/db/messages');
 const { readDelivery } = await import('@archon/core/utils/chat-turns');
-const { listQueuedMessages } = await import('@archon/core/utils/conversation-queue-store');
+const { listQueuedMessages, listConversationsWithQueued } = await import(
+  '@archon/core/utils/conversation-queue-store'
+);
+const { releaseHeldMessages } = await import('@archon/core/conversations/chat-wakes');
 const { notifyParentOfTurn } = await import('./notify-parent');
 
 interface Woken {
@@ -181,11 +184,19 @@ describe('no endless waking', () => {
     expect(woken.length).toBe(3);
     expect(rounds).toBe(3);
 
-    // Nothing is lost: the held notice waits in the queue for the person's next message.
+    // Nothing is lost, and nothing wakes the chat behind the brake: the held notice waits
+    // outside the queue — no drain takes it, not even the one after a restart.
     const notices = await userMessages('coordinator');
     const held = notices.at(-1);
-    expect(meta(held?.metadata)).toMatchObject({ source: 'child-turn' });
-    expect(readDelivery(held?.metadata)).toEqual({ state: 'queued' });
+    if (!held) throw new Error('no held notice');
+    expect(meta(held.metadata)).toMatchObject({
+      source: 'child-turn',
+      delivery: { state: 'held' },
+    });
+    expect((await listQueuedMessages('coordinator')).map(m => m.id)).not.toContain(held.id);
+    // The person's next message lets it in: queued again, for the turn that answers them.
+    expect(await releaseHeldMessages('coordinator')).toBe(1);
+    expect((await listQueuedMessages('coordinator', 'user-1')).map(m => m.id)).toContain(held.id);
     const said = (await listMessages('coordinator')).filter(
       m => m.role === 'assistant' && m.content.includes('без сообщения человека')
     );
@@ -205,6 +216,21 @@ describe('no endless waking', () => {
       }
     }
     expect(results).toEqual(['notified', 'notified', 'notified', 'held', 'held']);
+  });
+
+  test('a chat whose only notice is held is not drained after a restart', async () => {
+    process.env.CHAT_MAX_UNATTENDED_WAKES = '1';
+    await addMessage('developer', 'user', 'от координатора', { source: 'chat' });
+    expect(
+      await notifyParentOfTurn(
+        { conversationId: 'web-helper', outcome: 'answered', actor: person },
+        dispatch
+      )
+    ).toBe('held');
+    expect(woken).toEqual([]);
+    expect((await listConversationsWithQueued()).map(c => c.conversationDbId)).not.toContain(
+      'developer'
+    );
   });
 
   test('a word from the person lets the chat be woken again', async () => {

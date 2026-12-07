@@ -60,6 +60,7 @@ const { registerConversationProcessingRoute } = await import(
   '../routes/api.conversation-processing'
 );
 const { createChatOperations } = await import('./operations');
+const { actAsUserInProcess } = await import('../routes/api-request-auth');
 
 interface Dispatched {
   conversationId: string;
@@ -246,6 +247,43 @@ describe('send', () => {
     } finally {
       delete process.env.CHAT_MAX_UNATTENDED_WAKES;
     }
+  });
+});
+
+describe('held notices (the brake held them, or another person drove the child)', () => {
+  async function heldNotice(chatId: string): Promise<string> {
+    const row = await addMessage(
+      chatId,
+      'user',
+      'извещение',
+      { source: 'child-turn', delivery: { state: 'held' } },
+      'user-1'
+    );
+    return row.id;
+  }
+  function stateOf(rows: readonly { id: string; metadata: unknown }[], id: string): unknown {
+    const row = rows.find(m => m.id === id);
+    const metadata = typeof row?.metadata === 'string' ? JSON.parse(row.metadata) : row?.metadata;
+    return (metadata as { delivery?: { state?: unknown } } | undefined)?.delivery?.state;
+  }
+
+  test('the person’s own message lets them in: queued for the turn that answers it', async () => {
+    const held = await heldNotice('conv-coordinator');
+    const request = new Request('http://archon.internal/api/conversations/web-coordinator/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'продолжай' }),
+    });
+    actAsUserInProcess(request, { userId: 'user-1', role: 'admin', viaToken: true });
+    expect((await app.request(request)).status).toBe(200);
+    expect(stateOf(await listMessages('conv-coordinator'), held)).toBe('queued');
+  });
+
+  test('another chat’s message does not', async () => {
+    await chat('conv-developer', 'conv-coordinator');
+    const held = await heldNotice('conv-developer');
+    await ops.send({ conversationId: 'web-developer', message: 'шаг', waitSeconds: 0 }, coordinator);
+    expect(stateOf(await listMessages('conv-developer'), held)).toBe('held');
   });
 });
 
