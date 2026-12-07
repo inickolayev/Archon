@@ -76,7 +76,7 @@ A request that presents an `arc_pat_` token is judged on that token alone: an un
 
 These routes need a browser session. With a token they answer `403`, so a leaked token cannot mint or extend tokens.
 
-`POST /api/mcp` is an [MCP](https://modelcontextprotocol.io) server (Streamable HTTP, stateless) authenticated by the same gate. Its tools call the REST routes above in-process with your credentials, so they can do exactly what the token's owner can: `list_projects`, `list_conversations`, `create_conversation`, `send_message` (waits up to `waitSeconds`, default 120, maximum 240, for the assistant's turn; otherwise answers `running` and you read the reply with `get_messages`), `get_messages`, `list_workflows`, `run_workflow`, `list_runs`, `get_run`, `approve_run`, `reject_run` and `cancel_run`. `GET` and `DELETE` on `/api/mcp` answer `405`.
+`POST /api/mcp` is an [MCP](https://modelcontextprotocol.io) server (Streamable HTTP, stateless) authenticated by the same gate. Its tools call the REST routes above in-process with your credentials, so they can do exactly what the token's owner can: `list_projects`, `list_conversations`, `create_conversation`, `send_message` (waits up to `waitSeconds`, default 120, maximum 240, for the assistant's turn; otherwise answers `running` and you read the reply with `get_messages`), `get_messages`, `list_workflows`, `run_workflow`, `list_runs`, `get_run`, `approve_run`, `reject_run`, `cancel_run`, `list_chat_commands` and `list_mcp_servers`. `GET` and `DELETE` on `/api/mcp` answer `405`.
 
 Claude Code:
 
@@ -138,6 +138,9 @@ curl http://localhost:3090/api/health
 | POST | `/api/conversations/{id}/stop` | Call off the turn running in a conversation; `{ stopped: false }` when nothing was running |
 | POST | `/api/conversations/{id}/cancel` | Stop the chat reply a turn id names; returns whether it was stopped |
 | GET | `/api/conversations/{id}/image` | The bytes of the image at `?path=` that a reply named, re-validated against the conversation's own roots; `404` for any refusal |
+| GET | `/api/conversations/{id}/commands` | The chat's slash commands and skills, each with its source (`engine`, `project`, `factory`, `plugin`, `builtin`); `?refresh=1` asks the session again instead of the 5-minute cache |
+| GET | `/api/chat-commands` | The same for a chat not created yet, of the project `?codebaseId=` names (or of none) |
+| GET | `/api/mcp-servers` | The factory's MCP servers and, with `?codebaseId=` or `?conversationId=`, that session's, each with scope, state and error; `?refresh=1` asks again |
 
 ### List Conversations
 
