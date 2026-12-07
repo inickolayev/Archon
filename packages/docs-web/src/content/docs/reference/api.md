@@ -76,7 +76,7 @@ A request that presents an `arc_pat_` token is judged on that token alone: an un
 
 These routes need a browser session. With a token they answer `403`, so a leaked token cannot mint or extend tokens.
 
-`POST /api/mcp` is an [MCP](https://modelcontextprotocol.io) server (Streamable HTTP, stateless) authenticated by the same gate. Its tools call the REST routes above in-process with your credentials, so they can do exactly what the token's owner can: `list_projects`, `list_conversations`, `create_conversation`, `send_message` (waits up to `waitSeconds`, default 120, maximum 240, for the assistant's turn; otherwise answers `running` and you read the reply with `get_messages`), `get_messages`, `list_workflows`, `run_workflow`, `list_runs`, `get_run`, `approve_run`, `reject_run` and `cancel_run`. `GET` and `DELETE` on `/api/mcp` answer `405`.
+`POST /api/mcp` is an [MCP](https://modelcontextprotocol.io) server (Streamable HTTP, stateless) authenticated by the same gate. Its tools call the REST routes above in-process with your credentials, so they can do exactly what the token's owner can: `list_projects`, `list_conversations`, `create_conversation`, `send_message` (waits up to `waitSeconds`, default 120, maximum 240, for the assistant's turn; otherwise answers `running` and you read the reply with `get_messages`; optional `tier` and `effort` set the chat's model; the answer carries the message's `messageId` and `delivery`), `get_messages` (with each message's `delivery` and each answer's `turnModel`), `get_conversation_state`, `stop_turn` (the running turn, or only `turnId`), `unqueue_message`, `list_workflows`, `run_workflow`, `list_runs`, `get_run`, `approve_run`, `reject_run` and `cancel_run`. `GET` and `DELETE` on `/api/mcp` answer `405`.
 
 Claude Code:
 
@@ -134,7 +134,9 @@ curl http://localhost:3090/api/health
 | PATCH | `/api/conversations/{id}` | Update a conversation (rename) |
 | DELETE | `/api/conversations/{id}` | Soft-delete a conversation |
 | GET | `/api/conversations/{id}/messages` | List messages in a conversation |
-| POST | `/api/conversations/{id}/message` | Send a message to a conversation (JSON, or multipart with attachments; the text may be empty when a recording is attached, which is transcribed into the message) |
+| POST | `/api/conversations/{id}/message` | Send a message to a conversation (JSON, or multipart with attachments; the text may be empty when a recording is attached, which is transcribed into the message). Optional `tier` (`small`, `medium`, `large`) and `effort` (`low`, `medium`, `high`, `xhigh`, `max`) become the chat's model choice; the message is saved `queued` and answered by the running turn at its next step or by one next turn |
+| GET | `/api/conversations/{id}/turn` | Whether the chat is answering (with the running turn's id) and how many messages wait |
+| DELETE | `/api/conversations/{id}/messages/{messageId}/delivery` | Take back a message still `queued`; 409 once the agent has it |
 | POST | `/api/conversations/{id}/stop` | Call off the turn running in a conversation; `{ stopped: false }` when nothing was running |
 | POST | `/api/conversations/{id}/cancel` | Stop the chat reply a turn id names; returns whether it was stopped |
 | GET | `/api/conversations/{id}/image` | The bytes of the image at `?path=` that a reply named, re-validated against the conversation's own roots; `404` for any refusal |

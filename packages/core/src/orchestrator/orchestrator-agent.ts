@@ -59,6 +59,8 @@ import {
   reportChatTurn,
 } from './chat-turn';
 import { prepareChatTurnRequest, type ChatTurnRequest } from './chat-request';
+import { withTurnModelCaption } from './turn-model';
+import { handleModelCommand } from '../handlers/commands/model';
 import {
   buildFullPrompt,
   discoverAllWorkflows,
@@ -276,7 +278,7 @@ export async function handleMessage(
     // Reuse the config already loaded during workflow discovery (avoids a second disk read).
     // Fall back to loadConfig only when no codebase is scoped (discoveredConfig is undefined).
     const config = discoveredConfig ?? (await loadConfig());
-    const { providerKey, requestOptions, caps } = await prepareChatTurnRequest({
+    const { providerKey, requestOptions, caps, turnModel } = await prepareChatTurnRequest({
       platform,
       conversationId,
       conversation,
@@ -288,6 +290,9 @@ export async function handleMessage(
       config,
       cwd,
       abortSignal: context.abortSignal,
+      ...(context.chatTurn?.turnModel !== undefined
+        ? { turnModel: context.chatTurn.turnModel }
+        : {}),
     });
     // The threads that reach the running agent from outside this function.
     // Every provider forwards the signal to its SDK, which is what actually
@@ -301,6 +306,11 @@ export async function handleMessage(
       context.abortSignal === undefined
         ? stopHandle.signal
         : AbortSignal.any([stopHandle.signal, context.abortSignal]);
+    // ChessWin (chesswin-factory#46): messages sent while this turn runs reach the agent at
+    // its next step, when the provider takes messages into a live turn.
+    if (context.chatTurn !== undefined && caps.turnMessages === true) {
+      requestOptions.turnMessages = context.chatTurn.inbox.attach();
+    }
 
     // 5. Send to AI provider
     const aiClient = getAgentProvider(providerKey);
@@ -315,7 +325,9 @@ export async function handleMessage(
 
     const turn = await runChatTurn(
       {
-        platform,
+        // ChessWin (chesswin-factory#46): a chat turn's answer says what it ran with.
+        platform:
+          context.chatTurn !== undefined ? withTurnModelCaption(platform, turnModel) : platform,
         conversationId,
         aiClient,
         fullPrompt,
@@ -324,6 +336,7 @@ export async function handleMessage(
         session,
         conversation,
         requestOptions,
+        ...(context.chatTurn !== undefined ? { observeChunk: context.chatTurn.inbox.observe } : {}),
       },
       gateResolution,
       discoveredCodebase ?? null,
@@ -625,10 +638,20 @@ async function handleDeterministicCommand(
     'worktree',
     // ChessWin: the chat's working branch (chesswin-factory#45).
     'branch',
+    // ChessWin: the chat's model tier and effort (chesswin-factory#46).
+    'model',
   ];
 
   if (!deterministicCommands.includes(command)) return false;
   getLog().debug({ command, conversationId }, 'deterministic_command');
+  if (command === 'model') {
+    await platform.sendMessage(
+      conversationId,
+      await handleModelCommand(conversation.id, parsed.args)
+    );
+    return true;
+  }
+
   if (command === 'register-project') {
     const result = await handleRegisterProject(message);
     await platform.sendMessage(conversationId, result);

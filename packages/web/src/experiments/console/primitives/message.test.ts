@@ -135,3 +135,35 @@ describe('toMessage — tool calls', () => {
     ]);
   });
 });
+
+describe('toMessage — the chat queue and model (chesswin-factory#46)', () => {
+  test('a user message carries its delivery, an answer what it ran with', () => {
+    const user = toMessage(raw({ id: 'm1', role: 'user' }, { delivery: { state: 'queued' } }));
+    const answer = toMessage(
+      raw(
+        { id: 'm2' },
+        {
+          turnModel: {
+            provider: 'claude',
+            model: 'opus',
+            tier: 'large',
+            effort: 'high',
+          },
+        }
+      )
+    );
+    expect(user.delivery).toEqual({ state: 'queued' });
+    expect(answer.turnModel).toEqual({
+      provider: 'claude',
+      model: 'opus',
+      tier: 'large',
+      effort: 'high',
+    });
+  });
+
+  test('a message from before the feature has neither', () => {
+    const m = toMessage(raw({ id: 'm1', content: 'hi there' }));
+    expect(m.delivery).toBeNull();
+    expect(m.turnModel).toBeNull();
+  });
+});

@@ -57,6 +57,10 @@ describe('Archon MCP tools', () => {
         'reject_run',
         'run_workflow',
         'send_message',
+        // ChessWin (chesswin-factory#46).
+        'get_conversation_state',
+        'stop_turn',
+        'unqueue_message',
       ].sort()
     );
   });

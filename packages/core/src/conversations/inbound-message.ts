@@ -53,6 +53,17 @@ export interface InboundMessage {
  * behaviour before any of this existed.
  */
 export async function persistInboundMessage(inbound: InboundMessage): Promise<boolean> {
+  return (await persistInboundMessageRow(inbound)) !== null;
+}
+
+/**
+ * ChessWin (chesswin-factory#46): the same, answering with the row it wrote and its
+ * conversation — the handles a queued message is answered by. Null when the write failed;
+ * never throws.
+ */
+export async function persistInboundMessageRow(
+  inbound: InboundMessage
+): Promise<{ messageId: string; conversationDbId: string } | null> {
   try {
     // Resolves the same row `handleMessage` will resolve a moment later, by the
     // same call: a conversation is adopted across platforms, never forked, so
@@ -64,7 +75,7 @@ export async function persistInboundMessage(inbound: InboundMessage): Promise<bo
       undefined,
       inbound.userId
     );
-    await messageDb.addMessage(
+    const row = await messageDb.addMessage(
       conversation.id,
       'user',
       inbound.text,
@@ -72,7 +83,7 @@ export async function persistInboundMessage(inbound: InboundMessage): Promise<bo
       inbound.userId,
       inbound.sentAtMs === undefined ? undefined : { sentAtMs: inbound.sentAtMs }
     );
-    return true;
+    return { messageId: row.id, conversationDbId: conversation.id };
   } catch (e: unknown) {
     const err = e instanceof Error ? e : new Error(String(e));
     getLog().warn(
@@ -83,6 +94,6 @@ export async function persistInboundMessage(inbound: InboundMessage): Promise<bo
       },
       'inbound_message.persist_failed'
     );
-    return false;
+    return null;
   }
 }

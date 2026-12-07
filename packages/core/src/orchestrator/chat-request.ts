@@ -34,6 +34,7 @@ import { getCodebaseEnvVars } from '../db/env-vars';
 import { generateTitleForUser } from '../services/user-title-generator';
 import { buildOrchestratorSystemAppend } from './prompt-builder';
 import { getLog } from './agent-log';
+import { applyTurnEffort, type TurnModelChoice, type TurnModelUsed } from './turn-model';
 
 export function applyPresetToRequestOptions(
   provider: string,
@@ -301,12 +302,16 @@ interface ChatTurnRequestInput {
    * provider through its own contract, so every provider aborts the same way.
    */
   abortSignal: AbortSignal | undefined;
+  /** ChessWin (chesswin-factory#46): the chat's tier and effort; absent — the old path. */
+  turnModel?: TurnModelChoice;
 }
 
 export interface ChatTurnRequest {
   providerKey: string;
   requestOptions: SendQueryOptions;
   caps: ProviderCapabilities;
+  /** ChessWin (chesswin-factory#46): what the turn runs with, for its answer's caption. */
+  turnModel: TurnModelUsed;
 }
 
 /**
@@ -342,11 +347,18 @@ export async function prepareChatTurnRequest(
   );
   // Main chat model: per-user default_model > configured `large` tier >
   // install assistants.<p>.model > built-in tier default (#1998).
-  const chatRequest = resolveChatModelRequest(aiProfile, configuredProviderKey, userAiPrefs, {
-    assistants: config.assistants,
-    tiers: config.tiers,
-  });
-  await reportTierFallback(platform, conversationId, conversation.id, chatRequest);
+  // ChessWin (chesswin-factory#46): a tier the chat chose replaces the default request.
+  const chosenTier = input.turnModel?.tier;
+  const chatRequest =
+    chosenTier !== undefined
+      ? resolveModelRequest(aiProfile, chosenTier, configuredProviderKey)
+      : resolveChatModelRequest(aiProfile, configuredProviderKey, userAiPrefs, {
+          assistants: config.assistants,
+          tiers: config.tiers,
+        });
+  if (chosenTier === undefined) {
+    await reportTierFallback(platform, conversationId, conversation.id, chatRequest);
+  }
   const providerKey = chatRequest.provider;
   const dbEnvVars = await loadChatCodebaseEnv(conversation.codebase_id);
   // Per-user AI-provider credentials (Phase 2), delivered as env. Merged LAST
@@ -395,6 +407,17 @@ export async function prepareChatTurnRequest(
   if (chatRequest.preset) {
     applyPresetToRequestOptions(providerKey, chatRequest.preset, requestOptions);
   }
+  if (input.turnModel?.effort !== undefined) {
+    applyTurnEffort(providerKey, input.turnModel.effort, requestOptions);
+  }
+  const effort = requestOptions.nodeConfig?.effort;
+  const tier = chosenTier ?? chatRequest.matchedTier;
+  const turnModel: TurnModelUsed = {
+    provider: providerKey,
+    ...(chatRequest.model !== undefined ? { model: chatRequest.model } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+  };
 
   if (!conversation.title && !trimmedMessage.startsWith('/')) {
     void generateTitleForUser(
@@ -410,7 +433,7 @@ export async function prepareChatTurnRequest(
       delivery.credentials
     );
   }
-  return { providerKey, requestOptions, caps };
+  return { providerKey, requestOptions, caps, turnModel };
 }
 
 function resolveChatExecutionUser(

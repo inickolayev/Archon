@@ -186,3 +186,47 @@ describe('MessageItem — something the writer quoted', () => {
     expect(without).not.toContain('Reply to this message');
   });
 });
+
+describe('MessageItem — the chat queue and model (chesswin-factory#46)', () => {
+  test('Убрать из очереди: a waiting message says so and offers to take it back', () => {
+    const html = renderToStaticMarkup(
+      <MessageItem message={message({ delivery: { state: 'queued' } })} onUnqueue={() => {}} />
+    );
+    expect(html).toContain('в очереди');
+    expect(html).toContain('Убрать');
+  });
+
+  test('a delivered message has no «Убрать»', () => {
+    const html = renderToStaticMarkup(
+      <MessageItem
+        message={message({ delivery: { state: 'delivered', turnId: 't1' } })}
+        onUnqueue={() => {}}
+      />
+    );
+    expect(html).toContain('доставлено в ход');
+    expect(html).not.toContain('Убрать');
+  });
+
+  test('Подпись ответа: an answer shows what its turn ran with', () => {
+    const html = renderToStaticMarkup(
+      <MessageItem
+        message={message({
+          role: 'assistant',
+          turnModel: {
+            provider: 'claude',
+            model: 'opus',
+            tier: 'large',
+            effort: 'high',
+          },
+        })}
+      />
+    );
+    expect(html).toContain('opus · large · high');
+  });
+
+  test('a message from before the feature reads as before', () => {
+    const html = renderToStaticMarkup(<MessageItem message={message()} />);
+    expect(html).not.toContain('в очереди');
+    expect(html).not.toContain(' · ');
+  });
+});

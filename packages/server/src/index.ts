@@ -54,6 +54,7 @@ import { SSETransport } from './adapters/web/transport';
 import { WorkflowEventBridge } from './adapters/web/workflow-bridge';
 import { DashboardEventPoller } from './adapters/web/dashboard-event-poller';
 import { PgNotifyListener } from './adapters/web/pg-notify-listener';
+import { startChatTurnRecovery } from './chat-turn-recovery';
 import { AttentionRouter } from './services/attention-router';
 import { hostItemTrackerForge, ItemTracker } from '@archon/adapters/item-tracker/item-tracker';
 import { WebPushDestination } from './services/web-push';
@@ -289,6 +290,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   telegram = opts.skipPlatformAdapters
     ? null
     : await startTelegramAdapter(adapterContext, web.adapter);
+  // ChessWin (chesswin-factory#46): continue the chat turns the restart cut off, drain the
+  // queues. After Telegram, so a Telegram chat's answers reach the phone; in the background,
+  // because it pushes branches and may wait on another process (it never throws).
+  void startChatTurnRecovery(web.adapter, lockManager, () => telegram);
 
   // Web background runs execute against a hidden worker conversation but deliver
   // to their visible parent; other runs use their owning conversation directly.

@@ -27,6 +27,8 @@ interface ChatStreamProps {
    * it did before and no message offers a reply.
    */
   onReply?: (quote: MessageQuote) => void;
+  /** ChessWin (chesswin-factory#46): take a waiting message back out of the chat queue. */
+  onUnqueue?: (messageId: string) => void;
 }
 
 /**
@@ -43,6 +45,7 @@ export function ChatStream({
   directory,
   conversationId,
   onReply,
+  onUnqueue,
 }: ChatStreamProps): ReactElement {
   // `workflow_result` messages are normally swept up by `isSystemCategory` (the
   // `workflow_` prefix), but they carry the run summary + a completion card — let
@@ -75,6 +78,7 @@ export function ChatStream({
                 directory={directory}
                 conversationId={conversationId}
                 onReply={onReply}
+                onUnqueue={onUnqueue}
               />
             ) : null}
             {showTools

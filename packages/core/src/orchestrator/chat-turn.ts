@@ -115,6 +115,11 @@ export interface ChatTurnInput {
   readonly session: { id: string; assistant_session_id: string | null };
   readonly conversation: Conversation;
   readonly requestOptions: SendQueryOptions;
+  /**
+   * ChessWin (chesswin-factory#46): sees every chunk of the provider stream, in order — how
+   * messages sent mid-turn reach the agent at its next step (`turn-inbox.ts`).
+   */
+  readonly observeChunk?: (chunk: MessageChunk) => Promise<void>;
 }
 
 /** Usage summed over every `result` chunk of the turn, as the workflow engine sums a node. */
@@ -262,6 +267,7 @@ function stoppableChunks(input: ChatTurnInput): {
   async function* chunks(): AsyncGenerator<MessageChunk> {
     try {
       for await (const msg of turnChunks(input)) {
+        await input.observeChunk?.(msg);
         if (msg.type === 'result' && resultFailed(msg) && turnStopped(input)) break;
         yield msg;
       }

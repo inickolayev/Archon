@@ -20,6 +20,9 @@ import type { Message } from '../primitives/message';
 import type { ConversationSummary } from '../primitives/conversation';
 import type { MessageQuote } from '../primitives/quoted-context';
 import { EMPTY_DIRECTORY, type Directory } from '../primitives/author';
+import { TurnModelPicker } from '../components/ChatTurnBits';
+import { turnToStop, type TurnModelChoice } from '../primitives/chat-turn';
+import { useChatTurnModel } from '../lib/use-chat-turn-model';
 
 // While a turn is active, refetch messages on this cadence so streamed replies
 // still surface if a per-conversation SSE event is dropped (cross-origin
@@ -323,15 +326,23 @@ export function ChatPage(): ReactElement {
   // Reveal the raw tool trace inline (toggled from the working indicator).
   const [showTools, setShowTools] = useState(false);
 
+  // ChessWin (chesswin-factory#46): the chat's model tier and effort. A send carries only
+  // what was changed here; the pickers read the chat again once a turn is over.
+  const turnModel = useChatTurnModel(activeConvId, loadTurnModel, busy);
+
   const onSend = (text: string, files?: File[]): void => {
     if (projectId === undefined) return;
+    // ChessWin (chesswin-factory#46): a send while the chat answers waits for the running
+    // turn's next step; Stop keeps naming the running turn.
+    const wasBusy = busy;
     setError(null);
     setNotice(null);
-    setBusy(true); // optimistic: disable the composer immediately
+    setBusy(true); // optimistic: show the reply as pending immediately
     void (async (): Promise<void> => {
       try {
         if (activeConvId === null) {
-          const conv = await skill.createConversation(projectId, text);
+          const conv = await skill.createConversation(projectId, text, turnModel.carried);
+          turnModel.sent();
           justCreatedRef.current = conv.conversationId;
           // Replace: the unsent `/chat/new` entry is not worth a Back step.
           navigate(chatPath(conv.conversationId), { replace: true });
@@ -348,12 +359,14 @@ export function ChatPage(): ReactElement {
             );
           }
         } else {
-          turnIdRef.current = await skill.sendMessage(activeConvId, text, files);
+          const sent = await skill.sendMessage(activeConvId, text, files, turnModel.carried);
+          turnModel.sent();
+          turnIdRef.current = turnToStop(turnIdRef.current, sent, wasBusy);
           invalidate(K.messages(activeConvId));
         }
       } catch (e: unknown) {
         setError(e instanceof Error ? e.message : 'Send failed.');
-        setBusy(false); // unblock so the user can retry
+        if (!wasBusy) setBusy(false); // unblock so the user can retry
       }
       // On success `busy` stays true until the settle detector sees the reply.
     })();
@@ -371,6 +384,20 @@ export function ChatPage(): ReactElement {
     skill.cancelConversation(activeConvId, turnId).catch((e: unknown) => {
       setError(e instanceof Error ? e.message : 'Stop failed.');
     });
+  };
+
+  // ChessWin (chesswin-factory#46): take a waiting message back before the agent has it.
+  const onUnqueue = (messageId: string): void => {
+    if (activeConvId === null) return;
+    const id = activeConvId;
+    skill
+      .unqueueMessage(id, messageId)
+      .then(() => {
+        invalidate(K.messages(id));
+      })
+      .catch((e: unknown) => {
+        setError(e instanceof Error ? e.message : 'Could not take the message back.');
+      });
   };
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -495,6 +522,7 @@ export function ChatPage(): ReactElement {
                   directory={directory}
                   conversationId={activeConvId ?? undefined}
                   onReply={setReplyTo}
+                  onUnqueue={onUnqueue}
                 />
                 {busy ? (
                   <WorkingIndicator
@@ -542,13 +570,22 @@ export function ChatPage(): ReactElement {
         // is JSON-only: nothing can ride it. So a recording alone cannot start a
         // chat, and the composer says so instead of swallowing the clip.
         canSendWithoutText={activeConvId !== null}
-        disabled={busy}
+        // ChessWin (chesswin-factory#46): typing stays open while the chat answers; only the
+        // first message of a new chat (the chat is being created) holds the composer.
+        disabled={busy && activeConvId === null}
+        busy={busy}
         quote={replyTo}
         onCancelQuote={cancelReply}
         onStop={activeConvId !== null ? onStop : undefined}
+        footerStart={<TurnModelPicker value={turnModel.choice} onChange={turnModel.setChoice} />}
       />
     </section>
   );
+}
+
+/** ChessWin (chesswin-factory#46): the chat's model choice, as the server holds it. */
+async function loadTurnModel(conversationId: string): Promise<TurnModelChoice | undefined> {
+  return (await skill.getTurnState(conversationId)).turnModel;
 }
 
 function ChatError({

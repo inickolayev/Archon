@@ -9,6 +9,15 @@ import type {
   HandleMessageContext,
 } from '@archon/core';
 import * as messageDb from '@archon/core/db/messages';
+import {
+  goesThroughQueue,
+  queuedDeliveryMetadata,
+  readDelivery,
+  rememberAttachments,
+  rememberTurnModel,
+  TURN_MODEL_ALLOWED,
+  type TurnModelChoice,
+} from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from '../adapters/web';
 import { checkedSSEWriter } from '../adapters/web/sse-writer';
 import { DASHBOARD_STREAM } from '../adapters/web/transport';
@@ -195,16 +204,32 @@ export function registerMessageRoutes(
     const message = dictated?.text ?? body.message;
 
     // Persist user message and pass DB ID to adapter for assistant message persistence
+    let queuedRow: messageDb.MessageRow | undefined;
     if (conv) {
-      const refused = await persistUserMessage(
+      const persisted = await persistUserMessage(
         c,
         conv,
         conversationId,
         { message, savedFiles },
         userId
       );
-      if (refused) return refused;
+      if (persisted instanceof Response) return persisted;
       webAdapter.setConversationDbId(conversationId, conv.id);
+      // ChessWin (chesswin-factory#46): the choice is the chat's, from the next turn that starts.
+      if (body.turnModel !== undefined) await rememberTurnModel(conv.id, body.turnModel);
+      if (readDelivery(persisted.metadata)?.state === 'queued') queuedRow = persisted;
+    }
+
+    // ChessWin (chesswin-factory#46): a message saved queued is answered by a turn that
+    // takes it from the queue — the running one at its next step, or one next turn with
+    // whatever else is waiting. Its files wait in core under its id until then.
+    if (conv && queuedRow !== undefined) {
+      rememberAttachments(queuedRow.id, savedFiles);
+      const queued = await dispatchToOrchestrator(conversationId, message, { actor }, undefined, {
+        conversationDbId: conv.id,
+        sender: userId ?? null,
+      });
+      return c.json({ ...queued, messageId: queuedRow.id, delivery: { state: 'queued' as const } });
     }
 
     // Pass savedFiles to dispatchToOrchestrator so cleanup happens inside the lock handler,
@@ -343,6 +368,27 @@ export function registerMessageRoutes(
 interface MessageBody {
   message: string;
   savedFiles: AttachedFile[];
+  /** ChessWin (chesswin-factory#46): the chat's model tier and effort from now on. */
+  turnModel?: TurnModelChoice;
+}
+
+/** A refused body: a tier or effort outside the lists is named as such, with what is allowed. */
+function refuseMessageBody(
+  c: Context,
+  issues: readonly { path: readonly PropertyKey[] }[]
+): Response {
+  const field = issues[0]?.path[0];
+  return field === 'tier' || field === 'effort'
+    ? c.json({ error: `Недопустимое значение ${field}. Допустимо — ${TURN_MODEL_ALLOWED}` }, 400)
+    : c.json({ error: 'message must be a non-empty string' }, 400);
+}
+
+function turnModelOf(parsed: TurnModelChoice): TurnModelChoice | undefined {
+  const choice = {
+    ...(parsed.tier !== undefined ? { tier: parsed.tier } : {}),
+    ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+  };
+  return Object.keys(choice).length > 0 ? choice : undefined;
 }
 
 /** The message and its saved attachments, or the response that refuses the body. */
@@ -365,11 +411,12 @@ async function readMultipartMessage(
     return c.json({ error: 'Invalid multipart form data' }, 400);
   }
 
-  const parsed = sendMessageMultipartSchema.pick({ message: true }).safeParse(body);
-  if (!parsed.success) {
-    return c.json({ error: 'message must be a non-empty string' }, 400);
-  }
+  const parsed = sendMessageMultipartSchema
+    .pick({ message: true, tier: true, effort: true })
+    .safeParse(body);
+  if (!parsed.success) return refuseMessageBody(c, parsed.error.issues);
   const { message } = parsed.data;
+  const turnModel = turnModelOf(parsed.data);
 
   const fileEntries: File[] = [];
   for (const entry of formEntries(body.files)) {
@@ -388,13 +435,14 @@ async function readMultipartMessage(
   ) {
     return c.json({ error: 'message must be a non-empty string' }, 400);
   }
-  if (fileEntries.length === 0) return { message, savedFiles: [] };
+  const choice = turnModel !== undefined ? { turnModel } : {};
+  if (fileEntries.length === 0) return { message, savedFiles: [], ...choice };
   const result = await persistUploadedFiles(conversationId, fileEntries.map(uploadEntryFromFile));
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);
   }
   getLog().info({ conversationId, fileCount: result.savedFiles.length }, 'message.files_uploaded');
-  return { message, savedFiles: result.savedFiles };
+  return { message, savedFiles: result.savedFiles, ...choice };
 }
 
 /** A multipart field parsed with `all: true` is absent, one entry, or a list of them. */
@@ -416,29 +464,36 @@ async function readJsonMessage(
   }
 
   const parsed = sendMessageBodySchema.safeParse(body);
-  if (!parsed.success) {
-    return c.json({ error: 'message must be a non-empty string' }, 400);
-  }
-  return { message: parsed.data.message, savedFiles: [] };
+  if (!parsed.success) return refuseMessageBody(c, parsed.error.issues);
+  const turnModel = turnModelOf(parsed.data);
+  return {
+    message: parsed.data.message,
+    savedFiles: [],
+    ...(turnModel !== undefined ? { turnModel } : {}),
+  };
 }
 
-/** Saves the user message to history; on failure removes its uploads and returns the 500. */
+/**
+ * Saves the user message to history and answers with its row; on failure removes its
+ * uploads and returns the 500.
+ */
 async function persistUserMessage(
   c: Context,
   conv: Conversation,
   conversationId: string,
   { message, savedFiles }: MessageBody,
   userId: string | undefined
-): Promise<Response | undefined> {
+): Promise<Response | messageDb.MessageRow> {
   // Omit path from persisted metadata — the on-disk file is ephemeral and will be
   // deleted after the AI processes it; storing stale paths would confuse future readers.
-  const meta =
+  const files =
     savedFiles.length > 0
       ? { files: savedFiles.map(f => ({ name: f.name, mimeType: f.mimeType, size: f.size })) }
       : undefined;
+  // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
+  const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(files) : files;
   try {
-    await messageDb.addMessage(conv.id, 'user', message, meta, userId);
-    return undefined;
+    return await messageDb.addMessage(conv.id, 'user', message, meta, userId);
   } catch (e: unknown) {
     getLog().error({ err: e, conversationId: conv.id }, 'message_persistence_failed');
     for (const file of savedFiles) {

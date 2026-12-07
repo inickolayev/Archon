@@ -10,6 +10,7 @@ type RawMessage = Pick<
  */
 
 import type { ProviderEvent } from '../lib/provider-events';
+import { readDelivery, readTurnModel, type MessageDelivery, type TurnModelUsed } from './chat-turn';
 
 export type MessageRole = 'user' | 'assistant' | 'system';
 
@@ -105,6 +106,13 @@ export interface Message {
    * by an engine that marks its relays from an older run.
    */
   engineNotice: boolean;
+  /**
+   * ChessWin (chesswin-factory#46): where a user message is in the chat queue. Optional so
+   * messages built elsewhere need not say; `toMessage` gives null when the row has none.
+   */
+  delivery?: MessageDelivery | null;
+  /** ChessWin (chesswin-factory#46): what the answer's turn ran with. */
+  turnModel?: TurnModelUsed | null;
 }
 
 interface ParsedMetadata {
@@ -213,6 +221,8 @@ export function toMessage(raw: RawMessage): Message {
     files,
     nodeText: readNodeText(meta.nodeText),
     engineNotice: meta.engineNotice === true,
+    delivery: readDelivery(meta as Record<string, unknown>),
+    turnModel: readTurnModel(meta as Record<string, unknown>),
   };
 }
 

@@ -235,6 +235,10 @@ function addConversationColumns(db: Database): void {
       'ALTER TABLE remote_agent_conversations ADD COLUMN user_id TEXT REFERENCES remote_agent_users(id) ON DELETE SET NULL'
     );
   }
+  // ChessWin (chesswin-factory#46): the chat's model tier and effort.
+  if (!colNames.has('turn_model')) {
+    db.run('ALTER TABLE remote_agent_conversations ADD COLUMN turn_model TEXT');
+  }
   // Indexes must be created here, not in createSchema(): these columns don't
   // exist on older databases until the ALTER TABLE statements above run, and
   // CREATE INDEX on a missing column aborts the entire createSchema()
@@ -362,6 +366,17 @@ function addMessageColumns(db: Database): void {
       'ALTER TABLE remote_agent_messages ADD COLUMN user_id TEXT REFERENCES remote_agent_users(id) ON DELETE SET NULL'
     );
   }
+  // ChessWin (chesswin-factory#46): the chat queue and the open chat turns, read at every
+  // start. Partial, so each index holds only the few rows waiting or running; the WHERE is
+  // the store's own (`conversation-queue-store.ts`), which is what lets the planner use it.
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_messages_chat_queued ON remote_agent_messages(conversation_id)
+     WHERE role = 'user' AND json_extract(metadata, '$.delivery.state') = 'queued'`
+  );
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_messages_chat_turn_open ON remote_agent_messages(conversation_id)
+     WHERE role = 'user' AND json_extract(metadata, '$.turn.state') IN ('running', 'continued')`
+  );
 }
 
 function addIsolationEnvironmentColumns(db: Database): void {
