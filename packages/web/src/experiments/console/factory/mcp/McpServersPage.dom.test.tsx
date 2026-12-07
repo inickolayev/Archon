@@ -7,7 +7,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { act } from 'react';
 import { MemoryRouter } from 'react-router';
 import type { Project } from '../../primitives/project';
-import { invalidate, set } from '../../store/cache';
+import { clearAll, invalidate, set } from '../../store/cache';
 import { K } from '../../store/keys';
 import { installDom } from '../test-dom.test-helpers';
 
@@ -64,6 +64,8 @@ afterEach(async () => {
 });
 
 async function open(): Promise<HTMLElement> {
+  // Another file of the same run may have filled these keys: start from an empty cache.
+  clearAll();
   set(K.projects, [project('cb-streti', 'streti')]);
   serve();
   const mounted = await mount(

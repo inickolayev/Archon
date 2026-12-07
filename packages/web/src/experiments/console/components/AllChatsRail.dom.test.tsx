@@ -7,7 +7,7 @@ import { afterAll, afterEach, expect, test } from 'bun:test';
 import { act } from 'react';
 import { MemoryRouter, useLocation } from 'react-router';
 import type { Project } from '../primitives/project';
-import { invalidate, set } from '../store/cache';
+import { clearAll, invalidate, set } from '../store/cache';
 import { K } from '../store/keys';
 import { installDom } from '../factory/test-dom.test-helpers';
 
@@ -90,6 +90,8 @@ afterEach(async () => {
 
 async function mountRail(at = '/console'): Promise<HTMLElement> {
   await unmount?.();
+  // Another file of the same run may have filled these keys: start from an empty cache.
+  clearAll();
   set(K.projects, [project('cb-streti', 'streti'), project('cb-chesswin', 'chesswin')]);
   set(K.needsYouCount, 0);
   set(K.directory, {
