@@ -35,7 +35,7 @@ import {
   openApiRouteRegistrar,
 } from './api-route-kit';
 import { toApiMessage } from './api-serializers';
-import { sentByChatMetadata } from '../chat-delegation/sent-by-chat';
+import { asSentByChat, sentByChatMetadata } from '../chat-delegation/sent-by-chat';
 import { releaseHeldMessages } from '@archon/core/conversations/chat-wakes';
 import {
   cancelConversationBodySchema,
@@ -203,7 +203,8 @@ export function registerMessageRoutes(
             ...(userId === undefined ? {} : { userId }),
           })
         : null;
-    const message = dictated?.text ?? body.message;
+    // ChessWin (chesswin-factory#47): what another chat sent is wrapped as data from it.
+    const message = await asSentByChat(c.req.raw, dictated?.text ?? body.message);
 
     // Persist user message and pass DB ID to adapter for assistant message persistence
     let queuedRow: messageDb.MessageRow | undefined;

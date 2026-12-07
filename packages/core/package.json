@@ -41,7 +41,8 @@
     "./conversations/chat-parent": "./src/conversations/chat-parent.ts",
     "./conversations/chat-delegation": "./src/conversations/chat-delegation.ts",
     "./conversations/child-turn-notice": "./src/conversations/child-turn-notice.ts",
-    "./conversations/chat-wakes": "./src/conversations/chat-wakes.ts"
+    "./conversations/chat-wakes": "./src/conversations/chat-wakes.ts",
+    "./conversations/chat-message-envelope": "./src/conversations/chat-message-envelope.ts"
   },
   "scripts": {
     "test": "bun run ../../scripts/package-tests.ts",
