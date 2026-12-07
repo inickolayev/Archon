@@ -7,7 +7,7 @@ import type {
   SDKUserMessage,
   SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { SessionCapabilities } from '@archon/provider-contract';
+import type { ChatSessionCapabilities } from '@archon/provider-contract';
 import {
   describeClaudeSession,
   observeSessionCapabilities,
@@ -106,7 +106,7 @@ describe('readSessionCapabilities', () => {
           toolCount: 0,
         },
       ],
-    } satisfies SessionCapabilities);
+    } satisfies ChatSessionCapabilities);
   });
 
   test('a field the SDK left out is an empty list, not an error', async () => {
@@ -174,7 +174,7 @@ describe('observeSessionCapabilities', () => {
   }
 
   test('a live turn reports what its session can do, and again when the commands change', async () => {
-    const seen: SessionCapabilities[] = [];
+    const seen: ChatSessionCapabilities[] = [];
     const changed = {
       type: 'system',
       subtype: 'commands_changed',
@@ -203,7 +203,7 @@ describe('observeSessionCapabilities', () => {
   });
 
   test('a session that cannot be read does not break the turn', async () => {
-    const seen: SessionCapabilities[] = [];
+    const seen: ChatSessionCapabilities[] = [];
     const passed: SDKMessage[] = [];
     const message = { type: 'system', subtype: 'status' } as unknown as SDKMessage;
     for await (const event of observeSessionCapabilities(

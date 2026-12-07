@@ -4,7 +4,7 @@
  * (chesswin-factory#48). The session reports it (`describeSession`), never a directory walk;
  * the engine only adds where each command comes from.
  */
-import type { DescribeSessionRequest, SessionCapabilities } from '@archon/providers/types';
+import type { DescribeSessionRequest, ChatSessionCapabilities } from '@archon/providers/types';
 import { ensureArchonWorkspacesPath } from '@archon/paths';
 import { NoDefaultProviderError } from '@archon/provider-contract';
 import { providerRegistry } from '@archon/providers';
@@ -57,7 +57,7 @@ const CAPABILITY_TTL_MS = 5 * 60_000;
 /** A guard over the provider's own initialize deadline, so a probe can never hang a request. */
 const PROBE_DEADLINE_MS = 3 * 60_000;
 
-const cache = new CapabilityCache<SessionCapabilities>(CAPABILITY_TTL_MS);
+const cache = new CapabilityCache<ChatSessionCapabilities>(CAPABILITY_TTL_MS);
 
 export function clearChatCapabilityCache(): void {
   cache.clear();
@@ -103,7 +103,7 @@ export async function describeTarget(
 /** The callback a live turn reports its session through; it replaces the cached entry. */
 export function rememberTurnCapabilities(
   target: Pick<CapabilityTarget, 'cwd' | 'provider' | 'userId'>
-): (capabilities: SessionCapabilities) => void {
+): (capabilities: ChatSessionCapabilities) => void {
   const key = capabilityKey(target);
   return capabilities => {
     cache.put(key, capabilities);

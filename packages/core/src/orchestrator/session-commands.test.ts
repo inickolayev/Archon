@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import * as providers from '@archon/providers';
-import type { DescribeSessionRequest, SessionCapabilities } from '@archon/providers/types';
+import type { DescribeSessionRequest, ChatSessionCapabilities } from '@archon/providers/types';
 import {
   makeCodebaseForSync,
   makeConversation,
@@ -23,7 +23,7 @@ import { parseSlashCommand } from '../utils/command-args';
 import { handleMessage } from './orchestrator-agent';
 import { clearChatCapabilityCache } from '../chat-capabilities/service';
 
-const session: SessionCapabilities = {
+const session: ChatSessionCapabilities = {
   commands: [
     {
       name: 'prepare-task',

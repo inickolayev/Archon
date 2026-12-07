@@ -27,7 +27,7 @@ export type {
   ProviderWarning,
   TokenUsage,
   DescribeSessionRequest,
-  SessionCapabilities,
+  ChatSessionCapabilities,
   SessionCommand,
   SessionMcpServer,
   SessionMcpServerStatus,

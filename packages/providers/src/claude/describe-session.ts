@@ -17,7 +17,7 @@ import type {
   SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
 import type {
-  SessionCapabilities,
+  ChatSessionCapabilities,
   SessionCommand,
   SessionMcpServer,
 } from '@archon/provider-contract';
@@ -61,7 +61,7 @@ function toSessionMcpServers(statuses: readonly McpServerStatus[] | undefined): 
 /** Commands from the initialize answer, MCP servers from a status request on the same session. */
 export async function readSessionCapabilities(
   session: CapabilitySource
-): Promise<SessionCapabilities> {
+): Promise<ChatSessionCapabilities> {
   const init = await session.initializationResult();
   const statuses = await session.mcpServerStatus();
   return {
@@ -93,7 +93,7 @@ export async function describeClaudeSession(
   options: Options,
   controller: AbortController,
   deps: DescribeSessionDeps
-): Promise<SessionCapabilities> {
+): Promise<ChatSessionCapabilities> {
   const input = idleInput();
   const session = deps.query({ prompt: input.messages, options });
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -128,9 +128,9 @@ export async function describeClaudeSession(
 export async function* observeSessionCapabilities(
   events: AsyncIterable<SDKMessage>,
   session: CapabilitySource,
-  report: (capabilities: SessionCapabilities) => void
+  report: (capabilities: ChatSessionCapabilities) => void
 ): AsyncGenerator<SDKMessage> {
-  let latest: SessionCapabilities | undefined;
+  let latest: ChatSessionCapabilities | undefined;
   void readSessionCapabilities(session).then(
     capabilities => {
       latest = capabilities;

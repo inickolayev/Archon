@@ -38,14 +38,15 @@ export const chatCommandsResponseSchema = z
 
 const mcpServerGroupSchema = z
   .object({ ...sessionFields, servers: z.array(chatMcpServerSchema) })
-  .openapi('McpServerGroup');
+  .meta({ id: 'McpServerGroup' });
 
 export const mcpServersResponseSchema = z
   .object({
     /** Servers every chat gets, read in the workspaces root where no repository applies. */
     factory: mcpServerGroupSchema,
     /** All servers of the named project's or chat's session, the factory's included. */
-    project: mcpServerGroupSchema.nullable(),
+    // A nullable named component becomes a bare $ref in OpenAPI 3.0, losing nullability.
+    project: mcpServerGroupSchema.meta({ id: undefined }).nullable(),
   })
   .openapi('McpServersResponse');
 

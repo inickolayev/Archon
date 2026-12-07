@@ -5,7 +5,7 @@ import type { CredentialStatus } from './credential-status';
 import type { ProviderCapabilities } from './capabilities';
 import type { ProviderChunk } from './events';
 import type { EffortRung } from './effort';
-import type { DescribeSessionRequest, SessionCapabilities } from './session-capabilities';
+import type { DescribeSessionRequest, ChatSessionCapabilities } from './session-capabilities';
 
 /**
  * Claude Agent SDK AgentDefinition — inline sub-agent available via the Task tool.
@@ -289,7 +289,7 @@ export interface SendQueryOptions extends AgentRequestOptions {
    * provider learns it, and again when the session reports a change. A provider without
    * `describeSession` never calls it.
    */
-  onSessionCapabilities?: (capabilities: SessionCapabilities) => void;
+  onSessionCapabilities?: (capabilities: ChatSessionCapabilities) => void;
   /** Raw YAML node config — provider translates internally to SDK-specific options. */
   nodeConfig?: NodeConfig;
   /** Per-provider defaults from .archon/config.yaml assistants section. */
@@ -315,7 +315,7 @@ export interface IAgentProvider {
    * What a session in `request.cwd` would offer, read from the runtime without sending it a
    * message: no model call is made.
    */
-  describeSession?(request: DescribeSessionRequest): Promise<SessionCapabilities>;
+  describeSession?(request: DescribeSessionRequest): Promise<ChatSessionCapabilities>;
 
   resolveCredentialModel?(request: {
     model?: string;

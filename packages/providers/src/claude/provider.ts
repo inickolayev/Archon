@@ -36,7 +36,7 @@ import type {
   ProviderCredentialInput,
   ProviderCredentialKey,
   ProviderDiagnostics,
-  SessionCapabilities,
+  ChatSessionCapabilities,
 } from '@archon/provider-contract';
 import {
   query,
@@ -683,7 +683,7 @@ export class ClaudeProvider implements IAgentProvider {
    * ChessWin (chesswin-factory#48): the commands, skills and MCP servers a chat turn in
    * `request.cwd` would see, built from the same options a turn gets, without a model call.
    */
-  async describeSession(request: DescribeSessionRequest): Promise<SessionCapabilities> {
+  async describeSession(request: DescribeSessionRequest): Promise<ChatSessionCapabilities> {
     const controller = new AbortController();
     const onAbort = (): void => {
       controller.abort();

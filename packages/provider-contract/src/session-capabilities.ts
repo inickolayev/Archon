@@ -32,7 +32,7 @@ export interface SessionMcpServer {
   toolCount: number;
 }
 
-export interface SessionCapabilities {
+export interface ChatSessionCapabilities {
   commands: SessionCommand[];
   mcpServers: SessionMcpServer[];
 }

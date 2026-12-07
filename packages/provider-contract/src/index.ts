@@ -156,7 +156,7 @@ export { buildProviderSubprocessEnv } from './agent-provider';
 
 export type {
   DescribeSessionRequest,
-  SessionCapabilities,
+  ChatSessionCapabilities,
   SessionCommand,
   SessionMcpServer,
   SessionMcpServerStatus,

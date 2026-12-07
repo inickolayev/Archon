@@ -7496,7 +7496,14 @@ export interface components {
     };
     McpServersResponse: {
       factory: components['schemas']['McpServerGroup'];
-      project: components['schemas']['McpServerGroup'] & unknown;
+      project: {
+        cwd: string;
+        provider: string;
+        described: boolean;
+        /** Format: date-time */
+        checkedAt: string | null;
+        servers: components['schemas']['ChatMcpServer'][];
+      } | null;
     };
     McpServerGroup: {
       cwd: string;
