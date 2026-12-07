@@ -27,7 +27,9 @@ import type { Codebase, Conversation } from '../types';
 setLogLevel('silent');
 const db = await installChatBranchDb();
 const { autoChatBranchName, ensureChatBranch } = await import('./chat-branch');
-const { pushChatBranch, finishChatBranchTurn } = await import('./chat-branch-push');
+const { pushChatBranch, finishChatBranchTurn, readChatBranchHead } = await import(
+  './chat-branch-push'
+);
 const { chatBranchPromptSection } = await import('./chat-branch-prompt');
 const { SECRET_PATTERNS, wipExcludedPaths, wipExcludedPatterns } = await import(
   './chat-branch-secrets'
@@ -434,6 +436,24 @@ describe('the turn hook', () => {
     await finishChatBranchTurn(platform, 'web-none', await insertConversation(db, null));
 
     expect(sent).toEqual([]);
+  });
+});
+
+// ChessWin (chesswin-factory#47): the parent's notice states the head from the engine's record.
+describe('where a chat’s branch stands, read by the engine', () => {
+  test('the head in origin after a push, and none before', async () => {
+    expect(await readChatBranchHead(chat)).toEqual({ branch, state: 'absent' });
+    await commitFile(worktree, 'work.txt', 'work\n');
+    await afterTurn();
+    expect(await readChatBranchHead(chat)).toEqual({
+      branch,
+      state: 'pushed',
+      sha: await lsRemote(),
+    });
+  });
+
+  test('a chat without a working branch has none', async () => {
+    expect(await readChatBranchHead(await insertConversation(db, null))).toBeNull();
   });
 });
 

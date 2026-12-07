@@ -28,6 +28,7 @@ import {
   wakesHeldNotice,
   type ChildTurnOutcome,
 } from '@archon/core/conversations/child-turn-notice';
+import { readChatBranchHead } from '@archon/core/conversations/chat-branch-push';
 import { countUnattendedWakes, heldDeliveryMetadata } from '@archon/core/conversations/chat-wakes';
 import * as conversationDb from '@archon/core/db/conversations';
 import * as messageDb from '@archon/core/db/messages';
@@ -72,6 +73,8 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
     title: child.title,
     outcome: end.outcome,
     turn,
+    // From the engine's record of the branch, never from what the child wrote.
+    branch: await readChatBranchHead(child),
   });
 
   const childPerson = end.actor.kind === 'user' ? end.actor.userId : null;

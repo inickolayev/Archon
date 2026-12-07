@@ -42,6 +42,7 @@
     "./conversations/chat-delegation": "./src/conversations/chat-delegation.ts",
     "./conversations/child-turn-notice": "./src/conversations/child-turn-notice.ts",
     "./conversations/chat-wakes": "./src/conversations/chat-wakes.ts",
+    "./conversations/chat-branch-push": "./src/conversations/chat-branch-push.ts",
     "./conversations/chat-message-envelope": "./src/conversations/chat-message-envelope.ts"
   },
   "scripts": {

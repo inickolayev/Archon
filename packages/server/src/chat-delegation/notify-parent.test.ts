@@ -115,7 +115,9 @@ describe('Родитель свободен / Родитель отвечает'
       notice?.id,
     ]);
     expect(notice?.content).toContain('Я на ветке feat/x.');
-    expect(notice?.content).toContain('Ветка «feat/x»: в origin abc1234.');
+    // The child's own branch line is not repeated: the engine reads the branch itself, and
+    // this chat has no working branch.
+    expect(notice?.content).not.toContain('abc1234');
     expect(woken).toEqual([
       {
         conversationId: 'web-coordinator',
