@@ -112,3 +112,28 @@ describe('depth', () => {
     expect(await parent.childDepthRefusal('developer')).not.toBeNull();
   });
 });
+
+// ChessWin (chesswin-factory#47, review): one chat does not fan out without end.
+describe('how many children a chat keeps', () => {
+  test('the limit has a default and an override', () => {
+    expect(parent.maxChildren({})).toBe(8);
+    expect(parent.maxChildren({ CHAT_MAX_CHILDREN: '3' })).toBe(3);
+    expect(parent.maxChildren({ CHAT_MAX_CHILDREN: '0' })).toBe(8);
+    expect(parent.maxChildren({ CHAT_MAX_CHILDREN: 'many' })).toBe(8);
+  });
+
+  test('at the limit a new child is refused with the reason; a deleted child does not count', async () => {
+    await parent.setConversationParent('developer', 'coordinator');
+    await parent.setConversationParent('helper', 'coordinator');
+    const env = { CHAT_MAX_CHILDREN: '2' };
+    expect(await parent.childCountRefusal('coordinator', env)).toContain('2');
+    expect(await parent.childCountRefusal('coordinator', env)).toContain('CHAT_MAX_CHILDREN');
+
+    await db.query(
+      "UPDATE remote_agent_conversations SET deleted_at = '2026-12-08 10:00:00' WHERE id = 'helper'",
+      []
+    );
+    expect(await parent.countLiveChildren('coordinator')).toBe(1);
+    expect(await parent.childCountRefusal('coordinator', env)).toBeNull();
+  });
+});

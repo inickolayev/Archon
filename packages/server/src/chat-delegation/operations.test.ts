@@ -214,6 +214,48 @@ describe('create', () => {
   });
 });
 
+describe('create: what a failure or a crowd leaves behind', () => {
+  test('a parent that cannot be set leaves no chat behind: the new chat is deleted', async () => {
+    const failing = createChatOperations(
+      app,
+      { sleep: async () => undefined },
+      {
+        setParent: async () => {
+          throw new Error('db down');
+        },
+      }
+    );
+    await expect(
+      failing.create({ codebaseId: 'cb-chesswin', message: 'бриф' }, coordinator)
+    ).rejects.toThrow('db down');
+    const left = await db.query<{ deleted_at: string | null }>(
+      "SELECT deleted_at FROM remote_agent_conversations WHERE id <> 'conv-coordinator'",
+      []
+    );
+    expect(left.rows.length).toBe(1);
+    expect(left.rows[0]?.deleted_at).not.toBeNull();
+    // Nothing was sent into it.
+    expect(dispatched).toEqual([]);
+  });
+
+  test('a chat at its limit of live children is refused, and nothing is created', async () => {
+    process.env.CHAT_MAX_CHILDREN = '1';
+    try {
+      await chat('conv-developer', 'conv-coordinator');
+      await expect(ops.create({ codebaseId: 'cb-chesswin' }, coordinator)).rejects.toThrow(
+        'CHAT_MAX_CHILDREN'
+      );
+      const rows = await db.query<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM remote_agent_conversations',
+        []
+      );
+      expect(Number(rows.rows[0]?.n)).toBe(2);
+    } finally {
+      delete process.env.CHAT_MAX_CHILDREN;
+    }
+  });
+});
+
 describe('send', () => {
   test('Отправка без ожидания: the delivery comes back at once, marked as sent by the chat', async () => {
     await chat('conv-developer', 'conv-coordinator');

@@ -7,21 +7,27 @@
  * through the MCP, in any project of the factory, and no more. On top of that, only what a
  * chat needs and a person outside does not:
  *
- * - a chat created from a chat is its child (`chat-parent.ts`), never deeper than two levels;
- *   the first message is sent after the parent is set, so the child's first turn already has
- *   someone to tell when it ends;
+ * - a chat created from a chat is its child (`chat-parent.ts`), never deeper than two levels
+ *   and never more than `CHAT_MAX_CHILDREN` live children of one chat; the first message is
+ *   sent after the parent is set, so the child's first turn already has someone to tell when
+ *   it ends, and a child whose parent could not be set is deleted at once, never left loose;
  * - a chat does not write to itself, and a chat that machines have woken too many times in a
  *   row without a person is not woken again by another chat (`child-turn-notice.ts`).
  */
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { ChatCaller, ChatOperations } from '@archon/core/conversations/chat-delegation';
-import { childDepthRefusal, setConversationParent } from '@archon/core/conversations/chat-parent';
+import {
+  childCountRefusal,
+  childDepthRefusal,
+  setConversationParent,
+} from '@archon/core/conversations/chat-parent';
 import { maxUnattendedWakes } from '@archon/core/conversations/child-turn-notice';
 import { countUnattendedWakes } from '@archon/core/conversations/chat-wakes';
 import * as conversationDb from '@archon/core/db/conversations';
 import type { InProcessApp } from '../mcp/api-client';
 import { chatToolHandlers, type ChatToolDeps, type ChatToolHandlers } from '../mcp/chat-tools';
 import { createActingApiCall } from './acting-api-call';
+import { getLog } from '../server-log';
 
 /** The tool's answer as a value; a tool error becomes an error with the API's message. */
 function valueOf(result: CallToolResult): unknown {
@@ -59,7 +65,28 @@ async function wakeRefusal(conversationId: string, caller: ChatCaller): Promise<
     : null;
 }
 
-export function createChatOperations(app: InProcessApp, deps: ChatToolDeps = {}): ChatOperations {
+/** What a test replaces: how the parent of a new chat is written. */
+export interface ChatOperationSeams {
+  setParent?: (childId: string, parentId: string) => Promise<void>;
+}
+
+/** Make the new chat a child of the caller; a chat left without its parent is deleted. */
+async function adopt(childId: string, parentId: string, seams: ChatOperationSeams): Promise<void> {
+  try {
+    await (seams.setParent ?? setConversationParent)(childId, parentId);
+  } catch (error) {
+    await conversationDb.softDeleteConversation(childId).catch((deleteError: unknown) => {
+      getLog().error({ err: deleteError, childId }, 'chat_delegation.orphan_delete_failed');
+    });
+    throw error;
+  }
+}
+
+export function createChatOperations(
+  app: InProcessApp,
+  deps: ChatToolDeps = {},
+  seams: ChatOperationSeams = {}
+): ChatOperations {
   const tools = (caller: ChatCaller): ChatToolHandlers =>
     chatToolHandlers(
       createActingApiCall(app, {
@@ -80,8 +107,10 @@ export function createChatOperations(app: InProcessApp, deps: ChatToolDeps = {})
     listProjects: async (input, caller) => valueOf(await tools(caller).list_projects(input)),
     list: async (input, caller) => valueOf(await tools(caller).list_conversations(input)),
     create: async (input, caller) => {
-      const tooDeep = await childDepthRefusal(caller.conversationDbId);
-      if (tooDeep !== null) throw new Error(tooDeep);
+      const refused =
+        (await childDepthRefusal(caller.conversationDbId)) ??
+        (await childCountRefusal(caller.conversationDbId));
+      if (refused !== null) throw new Error(refused);
       const { message, ...fields } = input;
       const created = valueOf(await tools(caller).create_conversation(fields)) as {
         conversationId?: unknown;
@@ -90,7 +119,7 @@ export function createChatOperations(app: InProcessApp, deps: ChatToolDeps = {})
       if (typeof created.id !== 'string' || typeof created.conversationId !== 'string') {
         throw new Error('чат создан, но сервер не назвал его id');
       }
-      await setConversationParent(created.id, caller.conversationDbId);
+      await adopt(created.id, caller.conversationDbId, seams);
       if (message === undefined) return created;
       const firstMessage = await send(
         { conversationId: created.conversationId, message, waitSeconds: 0 },
