@@ -1,7 +1,7 @@
 import type { components } from '../../../lib/api.generated';
 import { requestJson } from '../lib/http';
-import { toConversationSummary, type ConversationSummary } from '../primitives/conversation';
 import type { TurnModelChoice } from '../primitives/chat-turn';
+import { toConversationSummary, type ConversationSummary } from '../primitives/conversation';
 
 /**
  * ChessWin (chesswin-factory#48): chats across projects, what a chat can run with `/`, and the
@@ -43,7 +43,7 @@ export async function createChat(
   choice: TurnModelChoice = {}
 ): Promise<components['schemas']['CreateConversationResponse']> {
   return requestJson('/api/conversations', 'post', {
-    body: codebaseId !== null ? { codebaseId, message, ...choice } : { message, ...choice },
+    body: { ...(codebaseId !== null ? { codebaseId } : {}), message, ...choice },
   });
 }
 

@@ -499,9 +499,9 @@ function clearEffects(): void {
     mockGetOrCreateConversation,
     mockIsRunTranscriptConversation,
     mockCancel,
+    mockDescribeTarget,
     mockUnqueueMessage,
     mockCountQueued,
-    mockDescribeTarget,
   ]) {
     m.mockClear();
   }

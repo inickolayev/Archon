@@ -21,12 +21,12 @@ import type { Message } from '../primitives/message';
 import type { ConversationSummary } from '../primitives/conversation';
 import type { MessageQuote } from '../primitives/quoted-context';
 import { EMPTY_DIRECTORY, type Directory } from '../primitives/author';
-import { TurnModelPicker } from '../components/ChatTurnBits';
-import { turnToStop, type TurnModelChoice } from '../primitives/chat-turn';
-import { useChatTurnModel } from '../lib/use-chat-turn-model';
 import { chatSlashCommands } from '../components/SlashSuggestions';
 import { AllChatsHeading } from './AllChatsHeading';
 import { ALL_CHATS_SCOPE, CONVERSATION_LISTS, allChatsKey, chatPagePath } from '../lib/all-chats';
+import { TurnModelPicker } from '../components/ChatTurnBits';
+import { turnToStop, type TurnModelChoice } from '../primitives/chat-turn';
+import { useChatTurnModel } from '../lib/use-chat-turn-model';
 
 // While a turn is active, refetch messages on this cadence so streamed replies
 // still surface if a per-conversation SSE event is dropped (cross-origin
@@ -501,7 +501,7 @@ export function ChatPage(): ReactElement {
               const conv = await createChatOnBranch(projectId, request).catch((e: unknown) => {
                 throw new Error(chatBranchRefusal(e));
               });
-              invalidate(K.conversations(projectId));
+              invalidate(CONVERSATION_LISTS);
               invalidate(K.messages(conv.conversationId));
               navigate(chatPath(conv.conversationId));
             }}

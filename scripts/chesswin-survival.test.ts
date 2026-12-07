@@ -141,6 +141,7 @@ const OURS: Record<string, string[]> = {
   'the console shows every chat, suggests `/` commands and lists MCP servers': [
     'packages/web/src/experiments/console/lib/all-chats.ts',
     'packages/web/src/experiments/console/skills/chats.ts',
+    'packages/web/src/experiments/console/skills/chats.test.ts',
     'packages/web/src/experiments/console/components/AllChatsRail.tsx',
     'packages/web/src/experiments/console/components/AllChatsRail.dom.test.tsx',
     'packages/web/src/experiments/console/components/SlashSuggestions.tsx',
@@ -329,8 +330,11 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
       'ensureChatBranch(conversation, codebases)',
     ],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'finishChatBranchTurn('],
-    // `/branch` is answered by the engine because it is on the engine's command list (#48).
-    ['packages/core/src/chat-capabilities/engine-commands.ts', "name: 'branch'"],
+    // The deterministic command list moved into our engine-commands.ts with #48.
+    [
+      'packages/core/src/chat-capabilities/engine-commands.ts',
+      "ChessWin: the chat's working branch (chesswin-factory#45)",
+    ],
     ['packages/core/src/orchestrator/prompt-builder.ts', 'chatBranchPromptSection('],
     ['packages/core/src/handlers/command-handler.ts', 'handleBranchCommand('],
     ['packages/core/package.json', './conversations/chat-branch-api'],
@@ -354,7 +358,10 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'observeChunk: context.chatTurn'],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'withTurnModelCaption('],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'handleModelCommand('],
-    ['packages/core/src/chat-capabilities/engine-commands.ts', "name: 'model'"],
+    [
+      'packages/core/src/chat-capabilities/engine-commands.ts',
+      "ChessWin: the chat's model tier and effort (chesswin-factory#46)",
+    ],
     ['packages/core/src/conversations/inbound-message.ts', 'persistInboundMessageRow('],
     ['packages/server/src/index.ts', 'startChatTurnRecovery('],
     ['packages/server/src/routes/api.ts', 'registerChatTurnRoutes('],

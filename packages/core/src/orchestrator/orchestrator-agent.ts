@@ -665,6 +665,12 @@ async function handleDeterministicCommand(
   if (await handleTelegramCommand(platform, conversationId, message, parsed)) return true;
   if (!DETERMINISTIC_COMMANDS.includes(command)) return false;
   getLog().debug({ command, conversationId }, 'deterministic_command');
+  if (command === 'skill' || command === 'mcp') {
+    const userId = actor.kind === 'user' ? actor.userId : undefined;
+    const reply = await answerCapabilityCommand(command, parsed.args, conversation, userId);
+    await platform.sendMessage(conversationId, reply);
+    return true;
+  }
   if (command === 'model') {
     await platform.sendMessage(
       conversationId,
@@ -672,12 +678,7 @@ async function handleDeterministicCommand(
     );
     return true;
   }
-  if (command === 'skill' || command === 'mcp') {
-    const userId = actor.kind === 'user' ? actor.userId : undefined;
-    const reply = await answerCapabilityCommand(command, parsed.args, conversation, userId);
-    await platform.sendMessage(conversationId, reply);
-    return true;
-  }
+
   if (command === 'register-project') {
     const result = await handleRegisterProject(message);
     await platform.sendMessage(conversationId, result);
