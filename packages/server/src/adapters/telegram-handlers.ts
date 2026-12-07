@@ -29,6 +29,11 @@ import {
   type ConversationLockManager,
 } from '@archon/core';
 import * as conversationDb from '@archon/core/db/conversations';
+import {
+  goesThroughQueue,
+  persistInboundMessageRow,
+  queuedDeliveryMetadata,
+} from '@archon/core/utils/chat-turns';
 import { createMessageErrorHandler, resolveUserId } from '../chat-host/inbound';
 import { conversationImageRoots } from '../messaging/conversation-image-roots';
 import { getLog } from '../server-log';
@@ -37,6 +42,7 @@ import { withOutboundMirror } from './mirror';
 import { accountLinkMessage, telegramAccess } from './telegram-access';
 import { createTurnStatus, withTurnStatus } from './telegram-status';
 import { persistTelegramFiles } from './telegram-uploads';
+import { dispatchQueuedTelegramMessage } from './telegram-queued-turn';
 import type { WebAdapter } from './web';
 
 export interface TelegramHandlerDeps {
@@ -218,6 +224,9 @@ export function wireTelegramHandlers(
       // file nobody can listen to.
       let turnText = message;
       let persistedUserMessage = false;
+      // ChessWin (chesswin-factory#46): the row of a message saved queued, for the turn that
+      // takes it; null for a command, or when the row could not be written.
+      let queuedRow: { messageId: string; conversationDbId: string } | null = null;
 
       // Everything between here and the lock can end this message early — a
       // refused upload returns, a database lookup can throw — and none of
@@ -285,28 +294,39 @@ export function wireTelegramHandlers(
         // says it was sent rather than the time we got around to inserting it,
         // so it also sits in the right place among the bubbles it arrived
         // between. The orchestrator is told not to write a second one.
-        persistedUserMessage = await persistInboundMessage({
+        // Shaped as the browser upload route writes it. The on-disk path is left
+        // out on purpose: the file is deleted once the agent has read it, and a
+        // stale path in the history would only mislead whoever reads it next.
+        const filesMetadata =
+          attachedFiles !== undefined && attachedFiles.length > 0
+            ? {
+                files: attachedFiles.map(f => ({
+                  name: f.name,
+                  mimeType: f.mimeType,
+                  size: f.size,
+                })),
+              }
+            : undefined;
+        const queued = goesThroughQueue(turnText);
+        const inbound = {
           platformType: 'telegram',
           platformConversationId: conversationId,
           text: turnText,
           ...(userId !== undefined ? { userId } : {}),
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
-          ...(attachedFiles !== undefined && attachedFiles.length > 0
-            ? {
-                // Shaped as the browser upload route writes it. The on-disk
-                // path is left out on purpose: the file is deleted once the
-                // agent has read it, and a stale path in the history would
-                // only mislead whoever reads it next.
-                metadata: {
-                  files: attachedFiles.map(f => ({
-                    name: f.name,
-                    mimeType: f.mimeType,
-                    size: f.size,
-                  })),
-                },
-              }
-            : {}),
-        });
+        };
+        if (queued) {
+          queuedRow = await persistInboundMessageRow({
+            ...inbound,
+            metadata: queuedDeliveryMetadata(filesMetadata),
+          });
+          persistedUserMessage = queuedRow !== null;
+        } else {
+          persistedUserMessage = await persistInboundMessage({
+            ...inbound,
+            ...(filesMetadata !== undefined ? { metadata: filesMetadata } : {}),
+          });
+        }
         // The console may be watching this conversation; nudge it rather than
         // leaving the message to the next poll.
         await webAdapter
@@ -328,6 +348,22 @@ export function wireTelegramHandlers(
       // actually happening until `begin` replaces it. Nothing to do for a
       // typed message: `queued` will not open a line that is not already up.
       if (isTurnRunning(conversationId)) turnStatus?.queued();
+
+      // ChessWin (chesswin-factory#46): a message saved queued is answered from the queue —
+      // by the running turn at its next step, or by one next turn with whatever else waits.
+      if (queuedRow !== null) {
+        await dispatchQueuedTelegramMessage({
+          lockManager,
+          telegramAdapter,
+          mirrored,
+          conversationId,
+          ...queuedRow,
+          attachedFiles,
+          userId,
+          messageStatus: turnStatus,
+        });
+        return;
+      }
 
       // Fire-and-forget: handler returns immediately, processing happens async
       lockManager

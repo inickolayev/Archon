@@ -11,6 +11,12 @@ import {
 import * as codebaseDb from '@archon/core/db/codebases';
 import * as conversationDb from '@archon/core/db/conversations';
 import * as messageDb from '@archon/core/db/messages';
+import {
+  goesThroughQueue,
+  queuedDeliveryMetadata,
+  rememberTurnModel,
+  readDelivery,
+} from '@archon/core/utils/chat-turns';
 import { resolveOutboundImage } from '@archon/core/messaging/image-access';
 import { getArchonWorkspacesPath } from '@archon/paths';
 import type { WebAdapter } from '../adapters/web';
@@ -31,6 +37,12 @@ import {
   openApiRouteRegistrar,
 } from './api-route-kit';
 import { toApiConversation } from './api-serializers';
+// ChessWin: a chat created on its working branch (chesswin-factory#45).
+import {
+  bindNewChatBranch,
+  chatBranchFieldsProblem,
+  checkNewChatBranch,
+} from './api.conversations-branch';
 import {
   conversationIdParamsSchema,
   conversationListResponseSchema,
@@ -232,7 +244,14 @@ export function registerConversationRoutes(
   // Accepts optional `message` field for atomic create+send (avoids ghost "Untitled" entries)
   registerOpenApiRoute(createConversationRoute, async c => {
     try {
-      const { codebaseId, message } = getValidatedBody(c, createConversationBodySchema);
+      const { codebaseId, message, branch, fromBranch, tier, effort } = getValidatedBody(
+        c,
+        createConversationBodySchema
+      );
+      // ChessWin: a chat created on its working branch (chesswin-factory#45).
+      const branchFields = { codebaseId, branch, fromBranch };
+      const branchProblem = chatBranchFieldsProblem(branchFields);
+      if (branchProblem !== null) return apiError(c, 400, branchProblem);
       const visibility = await requireConversationVisibility(c);
       if ('error' in visibility) return visibility.error;
       // Under enforcement the strictly resolved caller owns the row; a second,
@@ -249,6 +268,8 @@ export function registerConversationRoutes(
         if (!codebase) {
           return apiError(c, 400, 'Codebase not found', `No codebase with id "${codebaseId}"`);
         }
+        const branchRefusal = await checkNewChatBranch(codebase, branchFields);
+        if (branchRefusal !== null) return apiError(c, 400, branchRefusal);
       }
 
       const conversationId = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -261,11 +282,30 @@ export function registerConversationRoutes(
         userId
       );
       webAdapter.setConversationDbId(conversation.platform_conversation_id, conversation.id);
+      const onBranch = await bindNewChatBranch(conversation, branchFields);
+      if (!onBranch.ok) return apiError(c, onBranch.status, onBranch.reason);
+      // ChessWin (chesswin-factory#46): the first message's tier and effort are the chat's.
+      if (tier !== undefined || effort !== undefined) {
+        await rememberTurnModel(conversation.id, {
+          ...(tier !== undefined ? { tier } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+        });
+      }
 
       // If message provided, dispatch it atomically (avoids ghost "Untitled" conversations)
       if (message) {
+        // ChessWin (chesswin-factory#46): saved queued and answered from the queue, as a
+        // message to an existing chat is. A failed write falls back to the plain dispatch.
+        let queuedMessageId: string | undefined;
         try {
-          await messageDb.addMessage(conversation.id, 'user', message, undefined, userId);
+          const row = await messageDb.addMessage(
+            conversation.id,
+            'user',
+            message,
+            goesThroughQueue(message) ? queuedDeliveryMetadata() : undefined,
+            userId
+          );
+          if (readDelivery(row.metadata)?.state === 'queued') queuedMessageId = row.id;
         } catch (e: unknown) {
           // Log only (no SSE warning) — the SSE stream isn't connected yet for new conversations.
           // The existing /message endpoint emits a warning because the stream is guaranteed to be active.
@@ -292,21 +332,37 @@ export function registerConversationRoutes(
           );
         }
 
-        const result = await dispatchToOrchestrator(
-          conversation.platform_conversation_id,
-          message,
-          { actor }
-        );
+        const result =
+          queuedMessageId === undefined
+            ? await dispatchToOrchestrator(conversation.platform_conversation_id, message, {
+                actor,
+              })
+            : {
+                ...(await dispatchToOrchestrator(
+                  conversation.platform_conversation_id,
+                  message,
+                  { actor },
+                  undefined,
+                  { conversationDbId: conversation.id, sender: userId ?? null }
+                )),
+                messageId: queuedMessageId,
+                delivery: { state: 'queued' as const },
+              };
 
         return c.json({
           conversationId: conversation.platform_conversation_id,
           id: conversation.id,
           dispatched: true,
           ...result,
+          ...onBranch.fields,
         });
       }
 
-      return c.json({ conversationId: conversation.platform_conversation_id, id: conversation.id });
+      return c.json({
+        conversationId: conversation.platform_conversation_id,
+        id: conversation.id,
+        ...onBranch.fields,
+      });
     } catch (error) {
       getLog().error({ err: error }, 'create_conversation_failed');
       return apiError(c, 500, 'Failed to create conversation');

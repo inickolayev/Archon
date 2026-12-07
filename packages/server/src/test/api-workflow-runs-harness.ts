@@ -776,10 +776,21 @@ export function makeApp(lockManager?: ConversationLockManager): {
     emitLockEvent: mock(async () => {}),
   } as unknown as WebAdapter;
   const mockLockManager = {
-    acquireLock: mock(async (_id: string, fn: () => Promise<void>) => {
-      await fn();
-      return { status: 'started', turnId: 'turn-1' };
-    }),
+    acquireLock: mock(
+      async (
+        _id: string,
+        fn: () => Promise<void>,
+        options?: { afterTurn?: () => Promise<void> }
+      ) => {
+        // As the real lock: the caller's `afterTurn` runs after the turn, whatever it did.
+        try {
+          await fn();
+        } finally {
+          await options?.afterTurn?.();
+        }
+        return { status: 'started', turnId: 'turn-1' };
+      }
+    ),
     getStats: mock(makeIdleLockStats),
   } as unknown as ConversationLockManager;
   registerApiRoutes(app, mockWebAdapter, lockManager ?? mockLockManager);

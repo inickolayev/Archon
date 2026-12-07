@@ -167,6 +167,17 @@ const mockHandleMessage = mock(async (..._args: unknown[]) => {});
 const mockAddMessage = mock(async (..._args: unknown[]) => ({ id: 'msg-1' }));
 const mockListMessages = mock(async () => []);
 const mockStopTurn = mock((_conversationId: string) => true);
+// ChessWin (chesswin-factory#46): the chat's queue lives in core's store.
+const mockUnqueueMessage = mock(async (..._args: unknown[]) => 'unqueued' as const);
+const mockCountQueued = mock(async (..._args: unknown[]) => 0);
+const realChatTurns = { ...(await import('@archon/core/utils/chat-turns')) };
+mock.module('@archon/core/utils/chat-turns', () => ({
+  ...realChatTurns,
+  unqueueMessage: mockUnqueueMessage,
+  countQueued: mockCountQueued,
+  readTurnModel: async (): Promise<undefined> => undefined,
+  dropAttachments: async (): Promise<void> => undefined,
+}));
 
 // The run route asks the engine before it dispatches; these suites test who may reach it.
 mock.module('@archon/core/operations/workflow-start-admission', () => ({
@@ -294,6 +305,7 @@ function makeApp(): OpenAPIHono {
     }),
     getStats: mock(makeIdleLockStats),
     cancel: mockCancel,
+    activeTurn: mock(() => undefined),
   } as unknown as ConversationLockManager;
   registerApiRoutes(app, webAdapter, lockManager);
   return app;
@@ -384,6 +396,27 @@ const INGRESSES: readonly Ingress[] = [
       }),
     effects: () => [mockSoftDeleteConversation],
   },
+  // ChessWin (chesswin-factory#46): a chat's queue and turn.
+  {
+    name: 'turn state',
+    operation: 'get /api/conversations/{id}/turn',
+    access: 'read',
+    call: (app, user) =>
+      app.request(`/api/conversations/${PLATFORM_ID}/turn`, { headers: headersFor(user) }),
+    effects: () => [mockCountQueued],
+  },
+  {
+    name: 'unqueue',
+    operation: 'delete /api/conversations/{id}/messages/{messageId}/delivery',
+    access: 'write',
+    web: 'only',
+    call: (app, user) =>
+      app.request(`/api/conversations/${PLATFORM_ID}/messages/msg-1/delivery`, {
+        method: 'DELETE',
+        headers: headersFor(user),
+      }),
+    effects: () => [mockUnqueueMessage],
+  },
   {
     name: 'stop',
     operation: 'post /api/conversations/{id}/stop',
@@ -467,6 +500,8 @@ function clearEffects(): void {
     mockIsRunTranscriptConversation,
     mockCancel,
     mockDescribeTarget,
+    mockUnqueueMessage,
+    mockCountQueued,
   ]) {
     m.mockClear();
   }
@@ -909,7 +944,9 @@ describe('route inventory', () => {
   test('every route naming a conversation is in the ownership matrix', async () => {
     const res = await makeApp().request('/api/openapi.json');
     expect(res.status).toBe(200);
-    const doc = (await res.json()) as { paths: Record<string, Record<string, unknown>> };
+    const doc = (await res.json()) as {
+      paths: Record<string, Record<string, unknown>>;
+    };
 
     const declared: string[] = [];
     for (const [path, ops] of Object.entries(doc.paths)) {

@@ -1,5 +1,6 @@
 import type { components } from '../../../lib/api.generated';
 import { requestJson } from '../lib/http';
+import type { TurnModelChoice } from '../primitives/chat-turn';
 import { toConversationSummary, type ConversationSummary } from '../primitives/conversation';
 
 /**
@@ -38,10 +39,11 @@ export async function getConversation(conversationId: string): Promise<Conversat
 
 export async function createChat(
   codebaseId: string | null,
-  message: string
+  message: string,
+  choice: TurnModelChoice = {}
 ): Promise<components['schemas']['CreateConversationResponse']> {
   return requestJson('/api/conversations', 'post', {
-    body: codebaseId !== null ? { codebaseId, message } : { message },
+    body: { ...(codebaseId !== null ? { codebaseId } : {}), message, ...choice },
   });
 }
 

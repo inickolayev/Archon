@@ -57,6 +57,7 @@ import { registerHealthRoutes } from './api.health';
 import { registerItemRoutes } from './api.items';
 import { registerMcpRoute } from './api.mcp';
 import { registerMessageRoutes } from './api.messages';
+import { registerChatTurnRoutes } from './api.chat-turns';
 import { registerObservingRoute } from './api.observing';
 import { registerMetricViewsRoute, registerMetricsRoute } from './api.metrics';
 import { registerPackGraphRoute } from './api.packs';
@@ -169,6 +170,8 @@ export function registerApiRoutes(
   registerConversationRoutes(app, { webAdapter, dispatchToOrchestrator });
   registerCapabilityRoutes(app);
   registerMessageRoutes(app, { webAdapter, dispatchToOrchestrator, lockManager });
+  // ChessWin: a chat's queue and turns (chesswin-factory#46).
+  registerChatTurnRoutes(app, { webAdapter, lockManager });
   registerCodebaseRoutes(app, registration);
 
   app.doc('/api/openapi.json', {

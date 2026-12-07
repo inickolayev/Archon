@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { ChatList } from './ChatList';
+import { NewChatOnBranch, type ChatBranchRequest } from './NewChatOnBranch';
 import { PlatformBadge } from './PlatformBadge';
 import { conversationLabel, type ConversationSummary } from '../primitives/conversation';
 import type { Directory } from '../primitives/author';
@@ -14,6 +15,8 @@ interface ChatPickerProps {
   activeId: string | null;
   onSelect: (conversationId: string) => void;
   onNewChat: () => void;
+  /** ChessWin: create a chat on its own branch at once (chesswin-factory#45); no field without it. */
+  onNewChatOnBranch?: (request: ChatBranchRequest) => Promise<void>;
   /** Who is who — the list says whose chat each row is. */
   directory?: Directory;
   /**
@@ -43,6 +46,7 @@ export function ChatPicker({
   activeId,
   onSelect,
   onNewChat,
+  onNewChatOnBranch,
   directory,
   projectChoice,
 }: ChatPickerProps): ReactElement {
@@ -118,6 +122,9 @@ export function ChatPicker({
       >
         + New chat
       </button>
+      {onNewChatOnBranch !== undefined ? (
+        <NewChatOnBranch onCreate={onNewChatOnBranch} onNewChat={onNewChat} />
+      ) : null}
       {open ? (
         <div
           role="menu"

@@ -28,12 +28,24 @@ import {
   workflowRunLaunchMultipartSchema,
 } from './schemas/workflow-run-launch.schemas';
 
+// ChessWin (chesswin-factory#46): the message route reads the saved row (its delivery), so a
+// reset mock answers with a row, as the real `addMessage` does.
+const savedRow = async () => ({
+  id: 'msg-1',
+  conversation_id: MOCK_CONV.id,
+  role: 'user' as const,
+  content: 'hi',
+  metadata: '{}',
+  created_at: NOW,
+});
+
 describe('POST /api/conversations/:id/message multipart files', () => {
   beforeEach(() => {
     mockFindConversationByPlatformId.mockReset();
     mockFindConversationByPlatformId.mockResolvedValue(MOCK_CONV);
     mockHandleMessage.mockReset();
     mockAddMessage.mockReset();
+    mockAddMessage.mockImplementation(savedRow);
   });
 
   test.each(['text only', 'file then text', 'text then file', 'empty text'] as const)(
@@ -155,6 +167,7 @@ describe('POST /api/workflows/:name/run', () => {
     mockWorkflowStartRefusal.mockReset();
     mockWorkflowStartRefusal.mockResolvedValue(undefined);
     mockAddMessage.mockReset();
+    mockAddMessage.mockImplementation(savedRow);
     mockGenerateAndSetTitle.mockReset();
   });
 
@@ -522,11 +535,13 @@ describe('POST /api/workflows/:name/run', () => {
           }
         );
         expect(response.status).toBe(500);
+        const files = [{ name: 'request.txt', mimeType: 'text/plain', size: 7 }];
         expect(mockAddMessage).toHaveBeenCalledWith(
           MOCK_CONV.id,
           'user',
           'Deploy with attachment',
-          { files: [{ name: 'request.txt', mimeType: 'text/plain', size: 7 }] },
+          // ChessWin (chesswin-factory#46): a chat message is saved waiting for its turn.
+          ingress === 'message' ? { files, delivery: { state: 'queued' } } : { files },
           undefined
         );
         expect(mockHandleMessage).not.toHaveBeenCalled();

@@ -174,6 +174,14 @@ mock.module('@archon/core/utils/commands', () => ({
   findCommandFiles: mock(async () => []),
 }));
 
+// ChessWin (chesswin-factory#46): the chat's model choice is written through core's store.
+const realChatTurns = { ...(await import('@archon/core/utils/chat-turns')) };
+const mockRememberTurnModel = mock(async () => undefined);
+mock.module('@archon/core/utils/chat-turns', () => ({
+  ...realChatTurns,
+  rememberTurnModel: mockRememberTurnModel,
+}));
+
 import { registerApiRoutes } from './api';
 import { ConversationLockManager as RealLockManager } from '@archon/core/utils/conversation-lock';
 
@@ -469,7 +477,8 @@ describe('POST /api/conversations/:id/message', () => {
       MOCK_CONV.id,
       'user',
       'Test message',
-      undefined,
+      // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
+      { delivery: { state: 'queued' } },
       undefined
     );
   });
@@ -490,6 +499,69 @@ describe('POST /api/conversations/:id/message', () => {
     expect(body.accepted).toBe(true);
     // addMessage should NOT be called when conversation is not found
     expect(mockAddMessage).not.toHaveBeenCalled();
+  });
+
+  // ChessWin (chesswin-factory#46): a model tier and effort ride the message.
+  test.each([
+    [{ tier: 'huge' }, 'small, medium, large'],
+    [{ effort: 'ultra' }, 'low, medium, high, xhigh, max'],
+  ])('refuses %p before saving, naming what is allowed', async (choice, allowed) => {
+    mockFindConversationByPlatformId.mockImplementationOnce(async () => MOCK_CONV);
+    const { app } = makeApp();
+    const response = await app.request('/api/conversations/web-test-abc/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Hi', ...choice }),
+    });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: string }).error).toContain(allowed);
+    expect(mockAddMessage).not.toHaveBeenCalled();
+  });
+
+  test('a message with a tier and an effort makes them the chat choice', async () => {
+    mockFindConversationByPlatformId.mockImplementationOnce(async () => MOCK_CONV);
+    mockAddMessage.mockImplementationOnce(async () => ({
+      id: 'msg-1',
+      conversation_id: MOCK_CONV.id,
+      role: 'user' as const,
+      content: 'Hi',
+      metadata: '{}',
+      user_id: null,
+      created_at: new Date().toISOString(),
+    }));
+    mockRememberTurnModel.mockClear();
+    const { app } = makeApp();
+    const response = await app.request('/api/conversations/web-test-abc/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Hi', tier: 'medium', effort: 'high' }),
+    });
+    expect(response.status).toBe(200);
+    expect(mockRememberTurnModel).toHaveBeenCalledWith(MOCK_CONV.id, {
+      tier: 'medium',
+      effort: 'high',
+    });
+  });
+
+  test('a message without a choice leaves the chat choice alone', async () => {
+    mockFindConversationByPlatformId.mockImplementationOnce(async () => MOCK_CONV);
+    mockAddMessage.mockImplementationOnce(async () => ({
+      id: 'msg-1',
+      conversation_id: MOCK_CONV.id,
+      role: 'user' as const,
+      content: 'Hi',
+      metadata: '{}',
+      user_id: null,
+      created_at: new Date().toISOString(),
+    }));
+    mockRememberTurnModel.mockClear();
+    const { app } = makeApp();
+    await app.request('/api/conversations/web-test-abc/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Hi' }),
+    });
+    expect(mockRememberTurnModel).not.toHaveBeenCalled();
   });
 
   test('returns 400 when message is empty string', async () => {

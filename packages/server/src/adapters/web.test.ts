@@ -270,6 +270,15 @@ describe('WebAdapter.sendMessage — text event category', () => {
     expect(parsed.category).toBe('workflow_dispatch_status');
   });
 
+  // ChessWin (chesswin-factory#46): the console captions a live answer too.
+  test('carries what the chat turn ran with on the text event', async () => {
+    const { adapter, emitted } = makeAdapter();
+    const turnModel = { provider: 'claude', model: 'opus', tier: 'large', effort: 'high' };
+    await adapter.sendMessage('conv-1', 'the answer', { turnModel });
+    const parsed = JSON.parse(emitted[0]!) as { turnModel?: unknown };
+    expect(parsed.turnModel).toEqual(turnModel);
+  });
+
   test('omits the category key entirely for agent prose', async () => {
     const { adapter, emitted } = makeAdapter();
 

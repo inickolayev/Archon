@@ -36,7 +36,8 @@
     "./handlers/clone": "./src/handlers/clone.ts",
     "./config/config-loader": "./src/config/config-loader.ts",
     "./config/store-selection": "./src/config/store-selection.ts",
-    "./config/retention-config": "./src/config/retention-config.ts"
+    "./config/retention-config": "./src/config/retention-config.ts",
+    "./conversations/chat-branch-api": "./src/conversations/chat-branch-api.ts"
   },
   "scripts": {
     "test": "bun run ../../scripts/package-tests.ts",

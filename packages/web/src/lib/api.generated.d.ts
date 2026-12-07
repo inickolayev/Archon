@@ -2237,6 +2237,170 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/conversations/{id}/turn': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Whether the chat is answering, and how many messages wait
+     * @description `answering` while a turn of the chat runs, with the id a stop names; `queued` counts the messages the agent has not taken yet. A message sent while the chat answers reaches the running turn at its next step, or one next turn. `turnModel` is the chat model choice, absent while the chat runs the personal default.
+     */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description The chat turn state */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['ConversationTurnState'];
+          };
+        };
+        /** @description Authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Server error */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Identity backend unavailable */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/conversations/{id}/messages/{messageId}/delivery': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Take back a message the agent does not have yet
+     * @description A message sent while the chat is answering waits in the queue until the running turn takes it at its next step, or until the next turn starts. Until then it can be taken back: it stays in the history as `unqueued`, and the agent never receives it. A message already delivered or merged into a turn answers 409; that turn can only be stopped.
+     */
+    delete: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+          messageId: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Taken back */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['UnqueueMessageResponse'];
+          };
+        };
+        /** @description Authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description The agent already has the message */
+        409: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Server error */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Identity backend unavailable */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/codebases': {
     parameters: {
       query?: never;
@@ -7465,10 +7629,33 @@ export interface components {
       id: string;
       dispatched?: boolean;
       turnId?: string;
+      messageId?: string;
+      delivery?: components['schemas']['MessageDelivery'];
+      branch?: string;
+      workingPath?: string;
+      head?: string;
     };
+    MessageDelivery: {
+      state: components['schemas']['MessageDeliveryState'];
+      turnId?: string;
+    };
+    /** @enum {string} */
+    MessageDeliveryState: 'queued' | 'delivered' | 'merged' | 'unqueued';
     CreateConversationBody: {
       codebaseId?: string;
       message?: string;
+      branch?: string;
+      fromBranch?: string;
+      /**
+       * @description Model tier for this chat from now on: small, medium or large.
+       * @enum {string}
+       */
+      tier?: 'small' | 'medium' | 'large';
+      /**
+       * @description Reasoning effort for this chat from now on: low, medium, high, xhigh or max.
+       * @enum {string}
+       */
+      effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     };
     SuccessResponse: {
       success: boolean;
@@ -7538,13 +7725,35 @@ export interface components {
       accepted: boolean;
       status: string;
       turnId: string;
+      messageId?: string;
+      delivery?: components['schemas']['MessageDelivery'];
     };
     SendMessageBody: {
       message: string;
+      /**
+       * @description Model tier for this chat from now on: small, medium or large.
+       * @enum {string}
+       */
+      tier?: 'small' | 'medium' | 'large';
+      /**
+       * @description Reasoning effort for this chat from now on: low, medium, high, xhigh or max.
+       * @enum {string}
+       */
+      effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     };
     SendMessageMultipartBody: {
       /** @description The message text. May be empty only when one of the files is a recording, which is transcribed into the message. */
       message: string;
+      /**
+       * @description Model tier for this chat from now on: small, medium or large.
+       * @enum {string}
+       */
+      tier?: 'small' | 'medium' | 'large';
+      /**
+       * @description Reasoning effort for this chat from now on: low, medium, high, xhigh or max.
+       * @enum {string}
+       */
+      effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       /** @description Repeated files parts, each at most 10485760 bytes. Upload MIME type restrictions apply. */
       files?: string[];
     };
@@ -7553,6 +7762,22 @@ export interface components {
     };
     CancelConversationBody: {
       turnId: string;
+    };
+    ConversationTurnState: {
+      /** @enum {string} */
+      state: 'answering' | 'idle';
+      turnId?: string;
+      queued: number;
+      turnModel?: {
+        /** @enum {string} */
+        tier?: 'small' | 'medium' | 'large';
+        /** @enum {string} */
+        effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+      };
+    };
+    UnqueueMessageResponse: {
+      messageId: string;
+      delivery: components['schemas']['MessageDelivery'];
     };
     CodebaseListResponse: (components['schemas']['Codebase'] & {
       /** @description The keys of the workflow packs with a run on an item of this project, as GET /api/packs/{pack}/graph takes them. Empty when the project has no item on a pack stage; null when the item runs could not be scanned. */

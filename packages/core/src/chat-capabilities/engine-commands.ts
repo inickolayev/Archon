@@ -20,6 +20,18 @@ export const ENGINE_COMMANDS: readonly EngineCommand[] = [
     argumentHint: '<subcommand>',
   },
   { name: 'worktree', description: 'Work in an isolated worktree', argumentHint: '<subcommand>' },
+  // ChessWin: the chat's working branch (chesswin-factory#45).
+  {
+    name: 'branch',
+    description: 'Move this chat to a named branch',
+    argumentHint: '<branch> [--from <base>]',
+  },
+  // ChessWin: the chat's model tier and effort (chesswin-factory#46).
+  {
+    name: 'model',
+    description: "Show or set this chat's model tier and effort",
+    argumentHint: '[tier] [effort]',
+  },
   { name: 'setproject', description: 'Bind this chat to a project', argumentHint: '<name>' },
   {
     name: 'detach-project',

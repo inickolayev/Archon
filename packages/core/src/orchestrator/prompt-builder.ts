@@ -28,6 +28,7 @@ import {
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import { getArchonWorkspacesPath } from '@archon/paths';
 import { isRejectableUnreadableGate } from '../operations/workflow-operations';
+import { chatBranchPromptSection } from '../conversations/chat-branch-prompt';
 
 type PromptWorkflow = Pick<WorkflowDefinition, 'name' | 'description' | 'deprecated' | 'inputs'> & {
   readonly nodes: readonly unknown[];
@@ -689,9 +690,14 @@ export async function buildOrchestratorSystemAppend(
     ? codebases.find(c => c.id === conversation.codebase_id)
     : undefined;
 
-  const prompt = await (scopedCodebase
+  const projectPrompt = await (scopedCodebase
     ? buildProjectScopedPrompt(scopedCodebase, codebases, workflows, channel)
     : buildOrchestratorPrompt(codebases, workflows, channel));
+  // ChessWin (chesswin-factory#45): a chat on its working branch is told how to keep to it.
+  const branchRules = scopedCodebase
+    ? await chatBranchPromptSection(conversation, scopedCodebase)
+    : '';
+  const prompt = branchRules ? `${projectPrompt}\n\n${branchRules}` : projectPrompt;
   return scopedCodebase && channel === 'cli'
     ? `${prompt}\n\n${buildRunManagementSection(scopedCodebase.id)}`
     : prompt;

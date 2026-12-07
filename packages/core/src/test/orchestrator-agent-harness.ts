@@ -2,6 +2,7 @@ import type * as WorkflowRunSource from '@archon/workflows/run-source';
 import { testRunOwnerLease } from '@archon/workflows/store-conformance';
 /** Shared handleMessage mocks and fixtures; importing registers the suites' module mocks. */
 import type { RunActor } from '../operations/run-authorization';
+import type { Conversation } from '../types';
 import type { ProviderRegistry } from '@archon/provider-contract';
 import { mock, beforeEach } from 'bun:test';
 import {
@@ -563,6 +564,14 @@ mock.module('../operations/workflow-adoption', () => ({
       this.name = 'WorkflowAdoptionError';
     }
   },
+}));
+
+// The chat's working branch makes real worktrees; here every chat stays where it is.
+export const mockEnsureChatBranch = mock(async (conversation: Conversation) => conversation);
+export const mockFinishChatBranchTurn = mock(async (): Promise<void> => undefined);
+mock.module('../conversations/chat-branch-turn', () => ({
+  ensureChatBranch: mockEnsureChatBranch,
+  finishChatBranchTurn: mockFinishChatBranchTurn,
 }));
 
 mock.module('../orchestrator/prompt-builder', () => ({
