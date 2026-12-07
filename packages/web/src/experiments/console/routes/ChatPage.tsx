@@ -13,12 +13,16 @@ import { followTail } from '../lib/follow-tail';
 import { useEntity, invalidate } from '../store/cache';
 import { K } from '../store/keys';
 import * as skill from '../skills';
+import { createChat, listAllConversations } from '../skills/chats';
 import { ensureUtc } from '../lib/format';
 import type { Project } from '../primitives/project';
 import type { Message } from '../primitives/message';
 import type { ConversationSummary } from '../primitives/conversation';
 import type { MessageQuote } from '../primitives/quoted-context';
 import { EMPTY_DIRECTORY, type Directory } from '../primitives/author';
+import { chatSlashCommands } from '../components/SlashSuggestions';
+import { AllChatsHeading } from './AllChatsHeading';
+import { ALL_CHATS_SCOPE, CONVERSATION_LISTS, allChatsKey, chatPagePath } from '../lib/all-chats';
 
 // While a turn is active, refetch messages on this cadence so streamed replies
 // still surface if a per-conversation SSE event is dropped (cross-origin
@@ -107,10 +111,16 @@ export function ChatPage(): ReactElement {
   const { data: directoryData } = useEntity<Directory>(K.directory, () => skill.getDirectory());
   const directory = directoryData ?? EMPTY_DIRECTORY;
 
+  // ChessWin (chesswin-factory#48): with no project in the address this is All chats —
+  // every chat of mine, of every project and of none.
   const { data: conversations, error: conversationsError } = useEntity<ConversationSummary[]>(
-    projectId !== undefined ? K.conversations(projectId) : 'noop:no-project-convs',
-    () => (projectId !== undefined ? skill.listConversations(projectId) : Promise.resolve([]))
+    projectId !== undefined ? K.conversations(projectId) : allChatsKey(false),
+    () =>
+      projectId !== undefined ? skill.listConversations(projectId) : listAllConversations(false)
   );
+  const { data: projects } = useEntity<Project[]>(K.projects, () => skill.listProjects());
+  // The project an unsent chat of All chats is created in; null for none.
+  const [newChatProjectId, setNewChatProjectId] = useState<string | null>(null);
 
   // Every conversation of the project, whatever platform it was born on: a
   // chat started in Telegram continues here and vice versa. Sorted by last
@@ -127,7 +137,7 @@ export function ChatPage(): ReactElement {
     conversationId === undefined || conversationId === NEW_CHAT_SEGMENT ? null : conversationId;
 
   const chatPath = useCallback(
-    (segment: string): string => `/console/p/${projectId ?? ''}/chat/${segment}`,
+    (segment: string): string => chatPagePath(projectId, segment),
     [projectId]
   );
 
@@ -135,15 +145,15 @@ export function ChatPage(): ReactElement {
   // puts it in the URL (replace, so Back still leaves the chat rather than
   // bouncing between the two forms).
   useEffect(() => {
-    if (conversationId !== undefined || projectId === undefined) return;
-    const stored = readStoredChat(projectId);
+    if (conversationId !== undefined) return;
+    const stored = readStoredChat(projectId ?? ALL_CHATS_SCOPE);
     const pick = projectConversations.find(c => c.id === stored) ?? projectConversations[0];
     if (pick !== undefined) navigate(chatPath(pick.id), { replace: true });
   }, [conversationId, projectId, projectConversations, navigate, chatPath]);
 
   // Remember the chat on screen, so the bare `/chat` above can come back to it.
   useEffect(() => {
-    if (projectId !== undefined && activeConvId !== null) writeStoredChat(projectId, activeConvId);
+    if (activeConvId !== null) writeStoredChat(projectId ?? ALL_CHATS_SCOPE, activeConvId);
   }, [projectId, activeConvId]);
 
   const { data: messages, error: messagesError } = useEntity<Message[]>(
@@ -323,19 +333,21 @@ export function ChatPage(): ReactElement {
   const [showTools, setShowTools] = useState(false);
 
   const onSend = (text: string, files?: File[]): void => {
-    if (projectId === undefined) return;
     setError(null);
     setNotice(null);
     setBusy(true); // optimistic: disable the composer immediately
     void (async (): Promise<void> => {
       try {
         if (activeConvId === null) {
-          const conv = await skill.createConversation(projectId, text);
+          const conv =
+            projectId !== undefined
+              ? await skill.createConversation(projectId, text)
+              : await createChat(newChatProjectId, text);
           justCreatedRef.current = conv.conversationId;
           // Replace: the unsent `/chat/new` entry is not worth a Back step.
           navigate(chatPath(conv.conversationId), { replace: true });
           turnIdRef.current = conv.turnId;
-          invalidate(K.conversations(projectId));
+          invalidate(CONVERSATION_LISTS);
           invalidate(K.messages(conv.conversationId));
           // createConversation is JSON-only — files can't ride the first message.
           // Surface it as a non-error notice (not silently dropped); phrased so
@@ -406,10 +418,6 @@ export function ChatPage(): ReactElement {
     followTail(el, true);
   }, []);
 
-  if (projectId === undefined) {
-    return <EmptyState title="No project selected." />;
-  }
-
   const messageList = messages ?? [];
 
   // Surface a failed (re)load of the conversation list or message history — a
@@ -435,12 +443,20 @@ export function ChatPage(): ReactElement {
     <section className="flex h-full flex-col">
       <header className="flex flex-col gap-3 border-b border-border px-6 py-4">
         <div className="flex flex-wrap items-baseline justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="truncate text-base font-medium text-text-primary">
-              {project?.name ?? 'Project'}
-            </h1>
-            <p className="text-xs text-text-tertiary">{project?.path ?? 'Loading…'}</p>
-          </div>
+          {projectId !== undefined ? (
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-medium text-text-primary">
+                {project?.name ?? 'Project'}
+              </h1>
+              <p className="text-xs text-text-tertiary">{project?.path ?? 'Loading…'}</p>
+            </div>
+          ) : (
+            <AllChatsHeading
+              conversationId={activeConvId}
+              conversations={projectConversations}
+              newChatProjectId={newChatProjectId}
+            />
+          )}
           <ChatPicker
             conversations={projectConversations}
             activeId={activeConvId}
@@ -451,9 +467,18 @@ export function ChatPage(): ReactElement {
             onNewChat={() => {
               navigate(chatPath(NEW_CHAT_SEGMENT));
             }}
+            projectChoice={
+              projectId === undefined
+                ? {
+                    projects: projects ?? [],
+                    value: newChatProjectId,
+                    onChange: setNewChatProjectId,
+                  }
+                : undefined
+            }
           />
         </div>
-        <ProjectViewTabs projectId={projectId} active="chat" />
+        {projectId !== undefined ? <ProjectViewTabs projectId={projectId} active="chat" /> : null}
       </header>
 
       <div className="relative min-h-0 flex-1">
@@ -511,7 +536,7 @@ export function ChatPage(): ReactElement {
         ) : null}
       </div>
 
-      <WorkflowDock projectId={projectId} />
+      {projectId !== undefined ? <WorkflowDock projectId={projectId} /> : null}
 
       {notice !== null ? (
         <div className="shrink-0 border-t border-warning/30 bg-warning/[0.06] px-6 py-2 font-mono text-console-11 text-warning">
@@ -535,6 +560,7 @@ export function ChatPage(): ReactElement {
         quote={replyTo}
         onCancelQuote={cancelReply}
         onStop={activeConvId !== null ? onStop : undefined}
+        slashCommands={chatSlashCommands(activeConvId, projectId ?? newChatProjectId)}
       />
     </section>
   );

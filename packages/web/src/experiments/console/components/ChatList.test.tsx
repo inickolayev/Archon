@@ -9,6 +9,7 @@ const conv = (over: Partial<ConversationSummary> = {}): ConversationSummary => (
   platformType: 'web',
   lastActivityAt: '2026-09-19T10:00:00.000Z',
   userId: null,
+  codebaseId: null,
   ...over,
 });
 

@@ -26,6 +26,11 @@ import { formatQuotedMessage, type MessageQuote } from '../primitives/quoted-con
 import { ChatAttachments } from './ChatAttachments';
 import { ImageLightbox, type LightboxImage } from './ImageLightbox';
 import { QuotedBlock } from './QuotedBlock';
+import {
+  SlashSuggestions,
+  useSlashSuggestions,
+  type SlashSuggestionSource,
+} from './SlashSuggestions';
 
 interface ChatComposerProps {
   onSend: (message: string, files?: File[]) => void;
@@ -47,6 +52,8 @@ interface ChatComposerProps {
   canSendWithoutText?: boolean;
   /** Stops the reply in flight. While set and `disabled`, Stop takes Send's place. */
   onStop?: () => void;
+  /** ChessWin (chesswin-factory#48): where this chat's `/` suggestions are read from. */
+  slashCommands?: SlashSuggestionSource;
 }
 
 const MAX_HEIGHT = 200;
@@ -78,6 +85,7 @@ export function ChatComposer({
   onCancelQuote,
   canSendWithoutText = true,
   onStop,
+  slashCommands,
 }: ChatComposerProps): ReactElement {
   const [value, setValue] = useState('');
   const [files, setFiles] = useState<Attachment[]>([]);
@@ -100,6 +108,7 @@ export function ChatComposer({
   // then a drop) have to build on each other. Reading the snapshot made both
   // start from the same stale list, so the earlier batch was silently lost.
   const filesRef = useRef<Attachment[]>([]);
+  const slash = useSlashSuggestions(value, setValue, slashCommands, textareaRef);
 
   const setAttachments = (next: readonly Attachment[]): void => {
     filesRef.current = [...next];
@@ -198,6 +207,7 @@ export function ChatComposer({
     // Don't submit while an IME composition is in progress (Japanese,
     // Chinese, Korean, etc. — the first Enter accepts a candidate).
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (slash.onKeyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       submit();
@@ -287,6 +297,7 @@ export function ChatComposer({
           </span>
         </div>
       ) : null}
+      <SlashSuggestions view={slash} />
       <div className="mx-auto max-w-235">
         {quote !== null ? (
           <div
@@ -456,7 +467,7 @@ export function ChatComposer({
           )}
         </div>
         <div className="mt-2.25 flex items-center justify-between px-0.5 font-mono text-console-11 text-text-tertiary">
-          <span />
+          <span>{slash.hint}</span>
           <span>
             <span
               className="mr-1 inline-flex items-center rounded border px-1.25 py-px font-mono text-console-11 text-text-secondary"
