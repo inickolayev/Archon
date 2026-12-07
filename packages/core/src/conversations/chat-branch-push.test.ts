@@ -166,6 +166,53 @@ describe('everything a turn did is in origin by its end', () => {
   });
 });
 
+describe('a WIP commit that cannot be made', () => {
+  test('a project config that cannot be read stages nothing, and the earlier commits still go', async () => {
+    const head = await commitFile(worktree, 'mine.txt', 'mine\n');
+    await writeFile(join(worktree, '.env'), 'VAULT_TOKEN=s.changed\n');
+    await writeFile(join(worktree, 'kept.txt'), 'kept\n');
+    await writeFile(join(project.repo, '.archon', 'config.yaml'), 'worktree: [unclosed\n');
+
+    const pushed = await afterTurn();
+
+    expect(await git(worktree, 'diff', '--cached', '--name-only')).toBe('');
+    expect(pushed.wipCommit).toBeUndefined();
+    expect(pushed.line).toContain('WIP-коммит не сделан');
+    expect(await originHead(project.remote, branch)).toBe(head);
+  });
+
+  test('a locked index: the WIP commit is skipped and said, the earlier commits still go', async () => {
+    const head = await commitFile(worktree, 'mine.txt', 'mine\n');
+    await writeFile(join(worktree, 'kept.txt'), 'kept\n');
+    const lock = await git(
+      worktree,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-path',
+      'index.lock'
+    );
+    await writeFile(lock, '');
+
+    const pushed = await afterTurn();
+
+    expect(pushed.line).toContain('WIP-коммит не сделан');
+    expect(await originHead(project.remote, branch)).toBe(head);
+    await rm(lock);
+  });
+
+  test('a path with glob characters is taken out of the index literally', async () => {
+    await writeFile(join(worktree, '*.pem'), 'key\n');
+    await writeFile(join(worktree, 'a.pem'), 'key\n');
+    await writeFile(join(worktree, 'kept.txt'), 'kept\n');
+    await git(worktree, 'add', '-f', '--', ':(literal)*.pem', 'a.pem');
+
+    const pushed = await afterTurn();
+
+    expect(await filesInHead()).toEqual(['kept.txt']);
+    expect(pushed.skipped.sort()).toEqual(['*.pem', 'a.pem']);
+  });
+});
+
 describe('secrets stay out of the WIP commit', () => {
   test('the copied .env, copyFiles and linkFiles paths and ignored files are not committed', async () => {
     expect(await readFile(join(worktree, '.env'), 'utf8')).toContain('VAULT_TOKEN');

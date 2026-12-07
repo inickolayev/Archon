@@ -102,18 +102,41 @@ interface Leftovers {
   failure?: string;
 }
 
-async function commitLeftovers({
-  worktree,
-  repo,
-  turnId,
-}: ChatBranchPushInput): Promise<Leftovers> {
-  if (!(await isDirty(worktree))) return { skipped: [] };
+/**
+ * The WIP commit, which never throws: a failure is said in the branch line, and the turn's
+ * earlier commits are pushed all the same. The excluded paths are known before anything is
+ * staged, and whatever goes wrong after staging unstages everything again, so a secret is
+ * never left in the index for the agent's next commit to take.
+ */
+async function commitLeftovers(input: ChatBranchPushInput): Promise<Leftovers> {
+  const { worktree, repo } = input;
+  let patterns: string[];
+  try {
+    if (!(await isDirty(worktree))) return { skipped: [] };
+    patterns = await wipExcludedPatterns(repo);
+  } catch (error) {
+    return { skipped: [], failure: errorText(error) };
+  }
+  try {
+    return await stageAndCommit(input, patterns);
+  } catch (error) {
+    await tryGit(worktree, ['reset', '-q']);
+    return { skipped: [], failure: errorText(error) };
+  }
+}
+
+async function stageAndCommit(
+  { worktree, turnId }: ChatBranchPushInput,
+  patterns: readonly string[]
+): Promise<Leftovers> {
   await runGit(worktree, ['add', '-A']);
   const staged = (await runGit(worktree, ['diff', '--cached', '--name-only', '-z']))
     .split('\0')
     .filter(path => path.length > 0);
-  const skipped = wipExcludedPaths(staged, await wipExcludedPatterns(repo));
-  if (skipped.length > 0) await runGit(worktree, ['restore', '--staged', '--', ...skipped]);
+  const skipped = wipExcludedPaths(staged, patterns);
+  if (skipped.length > 0) {
+    await runGit(worktree, ['--literal-pathspecs', 'restore', '--staged', '--', ...skipped]);
+  }
   // Exit 0 means the index matches HEAD: only secrets were left, and they stay out.
   if ((await tryGit(worktree, ['diff', '--cached', '--quiet'])).ok) return { skipped };
   const committed = await tryGit(worktree, [
@@ -123,8 +146,12 @@ async function commitLeftovers({
     '-m',
     `wip(chat): незакоммиченное после хода ${turnId}`,
   ]);
-  if (!committed.ok) return { skipped, failure: lastLine(committed.stderr) };
+  if (!committed.ok) throw new Error(lastLine(committed.stderr));
   return { skipped, commit: await runGit(worktree, ['rev-parse', 'HEAD']) };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 type Delivery =
