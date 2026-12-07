@@ -8,7 +8,7 @@ import {
   type IPlatformAdapter,
 } from '@archon/core';
 import * as conversationDb from '@archon/core/db/conversations';
-import { notifyQueued, runQueuedTurn } from '@archon/core/utils/chat-turns';
+import { notifyQueued, runContinuedTurn, runQueuedTurn } from '@archon/core/utils/chat-turns';
 import { MirrorBuffer, withOutboundMirror } from '../adapters/mirror';
 import type { WebAdapter } from '../adapters/web';
 import { getLog } from './api-route-kit';
@@ -50,6 +50,12 @@ export interface QueuedDispatch {
   conversationDbId: string;
   /** Messages queued before a restart wait behind whatever ran then: merged, never delivered. */
   behind?: boolean;
+  /**
+   * Not a drain but the continuation of a turn a restart cut off (`turn-continuation.ts`):
+   * the turn whose record is on `recordMessageId`, continued under its own id. It does not
+   * join a waiting drain — the drain goes after it.
+   */
+  continuation?: { recordMessageId: string; turnId: string };
 }
 
 // Shared lock/dispatch/error handling for message and workflow endpoints
@@ -96,6 +102,20 @@ export function createOrchestratorDispatch(
           };
           if (queue === undefined) {
             await handleMessage(deliverTo, conversationId, message, context);
+          } else if (queue.continuation !== undefined) {
+            await runContinuedTurn({
+              conversationDbId: queue.conversationDbId,
+              turnId: queue.continuation.turnId,
+              recordMessageId: queue.continuation.recordMessageId,
+              signal,
+              // The note is the engine's, not the operator's: the chat shows the notice instead.
+              run: (note, extra) =>
+                handleMessage(deliverTo, conversationId, note, {
+                  ...context,
+                  ...extra,
+                  userMessagePersisted: true,
+                }),
+            });
           } else {
             await runQueuedTurn({
               conversationDbId: queue.conversationDbId,
@@ -157,7 +177,7 @@ export function createOrchestratorDispatch(
           }
         }
       },
-      queue === undefined ? undefined : { coalesce: true }
+      queue === undefined || queue.continuation !== undefined ? undefined : { coalesce: true }
     );
     if (result.status === 'queued-conversation') behind = true;
 

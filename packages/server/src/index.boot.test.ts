@@ -314,6 +314,10 @@ const mockRegisterApiRoutes = mock<typeof import('./routes/api').registerApiRout
   warmPackDiscovery: mockWarmPackDiscovery,
 }));
 mock.module('./routes/api', () => ({ registerApiRoutes: mockRegisterApiRoutes }));
+// ChessWin (chesswin-factory#46): the start's chat recovery reads the database.
+mock.module('./chat-turn-recovery', () => ({
+  startChatTurnRecovery: async (): Promise<void> => undefined,
+}));
 mock.module('./routes/webhooks', () => ({
   registerGiteaWebhookRoute: (): void => undefined,
   registerGitlabWebhookRoute: (): void => undefined,

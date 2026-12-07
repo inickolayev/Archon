@@ -21,3 +21,12 @@ export {
   type ChatTurnContext,
   type QueuedTurnExtra,
 } from '../orchestrator/queued-turn';
+export {
+  continueMaxAgeMs,
+  recoverChatTurns,
+  runContinuedTurn,
+  type RecoveryDeps,
+  type RecoverySummary,
+} from '../orchestrator/turn-continuation';
+export { finishChatBranchTurn } from '../conversations/chat-branch-turn';
+export type { ConversationRef, RunningTurn } from './conversation-queue-store';
