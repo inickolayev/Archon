@@ -345,7 +345,9 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
     ['packages/server/src/adapters/telegram-handlers.ts', 'dispatchQueuedTelegramMessage('],
     ['packages/server/src/adapters/web.ts', 'turnModel: metadata.turnModel'],
     ['packages/server/src/mcp/archon-mcp-server.ts', 'registerChatTurnTools('],
-    ['packages/server/src/mcp/chat-tools.ts', 'turnModelInput'],
+    // The tier and effort schemas live in the chat tools' one registry (chesswin-factory#47).
+    ['packages/core/src/conversations/chat-delegation.ts', '.enum(TURN_TIERS)'],
+    ['packages/server/src/mcp/chat-tools.ts', '...(tier !== undefined ? { tier } : {}),'],
     ['packages/web/src/experiments/console/primitives/message.ts', 'readDelivery('],
     ['packages/web/src/experiments/console/components/MessageItem.tsx', '<DeliveryLabel'],
     ['packages/web/src/experiments/console/components/MessageItem.tsx', '<TurnModelCaption'],

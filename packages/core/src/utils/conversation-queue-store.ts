@@ -19,13 +19,22 @@
  * `delivery` and `turn` are separate top-level keys: the dialect's top-level merge writes
  * one without touching the other.
  */
+import { randomUUID } from 'node:crypto';
 import { getDialect, pool } from '../db/connection';
+
+/**
+ * This process. A turn record names the process that runs it, so a start never takes for
+ * cut off a turn it runs itself (review of #46).
+ */
+export const CURRENT_BOOT_ID = randomUUID();
 
 export type DeliveryState = 'queued' | 'delivered' | 'merged' | 'unqueued';
 
 export interface MessageDelivery {
   state: DeliveryState;
   turnId?: string;
+  /** `delivered` mid-turn and the agent's output since proves it read it. */
+  confirmed?: true;
 }
 
 export type TurnState = 'running' | 'answered' | 'stopped' | 'interrupted' | 'continued';
@@ -37,6 +46,8 @@ export interface TurnRecord {
   lastActivityAt: string;
   /** Set once the engine continued this turn after a restart; it is never continued again. */
   continued?: true;
+  /** The process running it (`CURRENT_BOOT_ID` of that process). Absent on older records. */
+  bootId?: string;
 }
 
 export interface QueuedMessage {
@@ -55,9 +66,23 @@ export interface ConversationRef {
   userId: string | null;
 }
 
+/**
+ * Who sent a message (`user_id`; null for an unidentified sender). A chat turn answers one
+ * sender's messages and runs in that sender's name: another sender's wait for a turn of their
+ * own (chesswin-factory#46).
+ */
+export type Sender = string | null;
+
+/** A conversation with messages waiting from `sender`. */
+export interface QueuedFrom extends ConversationRef {
+  sender: Sender;
+}
+
 export interface RunningTurn extends ConversationRef {
   messageId: string;
   record: TurnRecord;
+  /** The sender of the message that started the turn. */
+  sender: Sender;
 }
 
 const DELIVERY_STATES: readonly DeliveryState[] = ['queued', 'delivered', 'merged', 'unqueued'];
@@ -108,13 +133,14 @@ export function readDelivery(metadata: unknown): MessageDelivery | undefined {
   return {
     state: state as DeliveryState,
     ...(typeof delivery.turnId === 'string' ? { turnId: delivery.turnId } : {}),
+    ...(delivery.confirmed === true ? { confirmed: true as const } : {}),
   };
 }
 
 export function readTurn(metadata: unknown): TurnRecord | undefined {
   const turn = parseMetadata(metadata).turn;
   if (!isRecord(turn)) return undefined;
-  const { id, state, startedAt, lastActivityAt, continued } = turn;
+  const { id, state, startedAt, lastActivityAt, continued, bootId } = turn;
   if (typeof id !== 'string' || !TURN_STATES.includes(state as TurnState)) return undefined;
   if (typeof startedAt !== 'string' || typeof lastActivityAt !== 'string') return undefined;
   return {
@@ -123,6 +149,7 @@ export function readTurn(metadata: unknown): TurnRecord | undefined {
     startedAt,
     lastActivityAt,
     ...(continued === true ? { continued: true } : {}),
+    ...(typeof bootId === 'string' ? { bootId } : {}),
   };
 }
 
@@ -149,8 +176,11 @@ async function patchMessage(
   return result.rowCount > 0;
 }
 
-/** A conversation's queued user messages, oldest first. */
-export async function listQueuedMessages(conversationDbId: string): Promise<QueuedMessage[]> {
+/** A conversation's queued user messages, oldest first; only `sender`'s when given. */
+export async function listQueuedMessages(
+  conversationDbId: string,
+  sender?: Sender
+): Promise<QueuedMessage[]> {
   const dialect = getDialect();
   const result = await pool.query<{
     id: string;
@@ -166,14 +196,16 @@ export async function listQueuedMessages(conversationDbId: string): Promise<Queu
      ORDER BY created_at ASC, ${dialect.messageOrderTieBreaker} ASC`,
     [conversationDbId]
   );
-  return result.rows.map(row => ({
-    id: row.id,
-    conversationDbId: row.conversation_id,
-    content: row.content,
-    createdAt: row.created_at,
-    userId: row.user_id,
-    metadata: parseMetadata(row.metadata),
-  }));
+  return result.rows
+    .filter(row => sender === undefined || row.user_id === sender)
+    .map(row => ({
+      id: row.id,
+      conversationDbId: row.conversation_id,
+      content: row.content,
+      createdAt: row.created_at,
+      userId: row.user_id,
+      metadata: parseMetadata(row.metadata),
+    }));
 }
 
 export async function countQueued(conversationDbId: string): Promise<number> {
@@ -204,6 +236,38 @@ export function returnToQueue(messageId: string, turnId: string): Promise<boolea
   );
 }
 
+/** Turn `turnId` read a message it was handed mid-turn: a restart no longer gives it back. */
+export function confirmDelivered(messageId: string, turnId: string): Promise<boolean> {
+  return patchMessage(
+    messageId,
+    { delivery: { state: 'delivered', turnId, confirmed: true } },
+    `${deliveryState()} = 'delivered' AND ${getDialect().jsonText('metadata', 'delivery.turnId')} = $3`,
+    [turnId]
+  );
+}
+
+/**
+ * After a restart cut turn `turnId` off: the messages it was handed mid-turn and never
+ * confirmed reading go back to the queue. The message that started the turn
+ * (`recordMessageId`) is the turn's own input and stays.
+ */
+export async function returnUnconfirmedDeliveries(
+  conversationDbId: string,
+  turnId: string,
+  recordMessageId: string
+): Promise<number> {
+  const dialect = getDialect();
+  const result = await pool.query(
+    `UPDATE remote_agent_messages SET metadata = ${dialect.jsonMerge('metadata', 1)}
+     WHERE conversation_id = $2 AND role = 'user' AND id <> $4
+       AND ${deliveryState()} = 'delivered'
+       AND ${dialect.jsonText('metadata', 'delivery.turnId')} = $3
+       AND ${dialect.jsonText('metadata', 'delivery.confirmed')} IS NULL`,
+    [JSON.stringify({ delivery: { state: 'queued' } }), conversationDbId, turnId, recordMessageId]
+  );
+  return result.rowCount;
+}
+
 export type UnqueueResult = 'unqueued' | 'not_queued' | 'not_found';
 
 /** Take back a message the agent does not have yet. */
@@ -225,15 +289,17 @@ export async function unqueueMessage(
   return found.rows.length > 0 ? 'not_queued' : 'not_found';
 }
 
-/** Conversations that have at least one queued message. */
-export async function listConversationsWithQueued(): Promise<ConversationRef[]> {
+/** Conversations that have at least one queued message: once per sender. */
+export async function listConversationsWithQueued(): Promise<QueuedFrom[]> {
   const result = await pool.query<{
     id: string;
     platform_conversation_id: string;
     platform_type: string;
     user_id: string | null;
+    sender_id: string | null;
   }>(
-    `SELECT DISTINCT c.id, c.platform_conversation_id, c.platform_type, c.user_id
+    `SELECT DISTINCT c.id, c.platform_conversation_id, c.platform_type, c.user_id,
+            m.user_id AS sender_id
      FROM remote_agent_messages m
      JOIN remote_agent_conversations c ON c.id = m.conversation_id
      WHERE m.role = 'user' AND ${deliveryState('m.metadata')} = 'queued' AND c.deleted_at IS NULL`,
@@ -244,6 +310,7 @@ export async function listConversationsWithQueued(): Promise<ConversationRef[]> 
     platformConversationId: row.platform_conversation_id,
     platformType: row.platform_type,
     userId: row.user_id,
+    sender: row.sender_id,
   }));
 }
 
@@ -255,13 +322,15 @@ function iso(ms: number): string {
 export async function startTurnRecord(
   messageId: string,
   turnId: string,
-  nowMs: number
+  nowMs: number,
+  bootId: string = CURRENT_BOOT_ID
 ): Promise<TurnRecord> {
   const record: TurnRecord = {
     id: turnId,
     state: 'running',
     startedAt: iso(nowMs),
     lastActivityAt: iso(nowMs),
+    bootId,
   };
   await patchMessage(messageId, { turn: record }, '1 = 1');
   return record;
@@ -331,12 +400,14 @@ export function markTurnContinued(
 export function resumeTurnRecord(
   messageId: string,
   turnId: string,
-  nowMs: number
+  nowMs: number,
+  bootId: string = CURRENT_BOOT_ID
 ): Promise<boolean> {
   return rewriteTurn(messageId, turnId, 'continued', record => ({
     ...record,
     state: 'running',
     lastActivityAt: iso(nowMs),
+    bootId,
   }));
 }
 
@@ -368,9 +439,10 @@ export async function listCutOffTurns(): Promise<RunningTurn[]> {
     platform_conversation_id: string;
     platform_type: string;
     user_id: string | null;
+    sender_id: string | null;
   }>(
     `SELECT m.id AS message_id, m.metadata, c.id, c.platform_conversation_id, c.platform_type,
-            c.user_id
+            c.user_id, m.user_id AS sender_id
      FROM remote_agent_messages m
      JOIN remote_agent_conversations c ON c.id = m.conversation_id
      WHERE m.role = 'user' AND ${turnField('state', 'm.metadata')} IN ('running', 'continued')
@@ -388,6 +460,7 @@ export async function listCutOffTurns(): Promise<RunningTurn[]> {
         platformConversationId: row.platform_conversation_id,
         platformType: row.platform_type,
         userId: row.user_id,
+        sender: row.sender_id,
       },
     ];
   });

@@ -10,7 +10,13 @@ import {
 import type { ChatOperations } from '@archon/core/conversations/chat-delegation';
 import type { ChildTurnOutcome } from '@archon/core/conversations/child-turn-notice';
 import * as conversationDb from '@archon/core/db/conversations';
-import { notifyQueued, runContinuedTurn, runQueuedTurn } from '@archon/core/utils/chat-turns';
+import {
+  drainLockKey,
+  notifyQueued,
+  runContinuedTurn,
+  runQueuedTurn,
+  type Sender,
+} from '@archon/core/utils/chat-turns';
 import { MirrorBuffer, withOutboundMirror } from '../adapters/mirror';
 import type { WebAdapter } from '../adapters/web';
 import { notifyParentOfTurn, type ChildTurnEnd } from '../chat-delegation/notify-parent';
@@ -45,12 +51,15 @@ async function resolveTelegramMirror(
 
 /**
  * ChessWin (chesswin-factory#46): the message was saved queued in this conversation. The
- * dispatch is then a drain: it joins the conversation's one waiting drain, and when it runs
- * it answers whatever is still queued — the message text passed to the dispatch is not
- * used. Attachments are not passed either: they wait in core under the message's id.
+ * dispatch is then a drain: it joins the conversation's waiting drain of the same sender,
+ * and when it runs it answers whatever that sender still has queued — the message text
+ * passed to the dispatch is not used. Attachments are not passed either: they wait in core
+ * under the message's id. Another sender's drain is a turn of its own, in their name.
  */
 export interface QueuedDispatch {
   conversationDbId: string;
+  /** The message's sender (`user_id`), whose name `extraContext.actor` is. */
+  sender: Sender;
   /** Messages queued before a restart wait behind whatever ran then: merged, never delivered. */
   behind?: boolean;
   /**
@@ -84,6 +93,21 @@ export function createOrchestratorDispatch(
   getTelegramAdapter?: TelegramAdapterSource,
   delegation?: ChatDelegationHost
 ) {
+  /** Remove the uploads after the turn: the agent reads them while it runs. */
+  async function removeUploads(
+    conversationId: string,
+    files: readonly AttachedFile[] | undefined
+  ): Promise<void> {
+    // The directory is shared with uploads that have not written their first file yet.
+    for (const f of files ?? []) {
+      await unlink(f.path).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT') {
+          getLog().warn({ err, filePath: f.path, conversationId }, 'upload.cleanup_failed');
+        }
+      });
+    }
+  }
+
   const tellParent =
     delegation === undefined
       ? undefined
@@ -137,6 +161,7 @@ export function createOrchestratorDispatch(
               conversationDbId: queue.conversationDbId,
               turnId: queue.continuation.turnId,
               recordMessageId: queue.continuation.recordMessageId,
+              sender: queue.sender,
               signal,
               // The note is the engine's, not the operator's: the chat shows the notice instead.
               run: (note, extra) =>
@@ -153,6 +178,7 @@ export function createOrchestratorDispatch(
               turnId,
               signal,
               behind,
+              sender: queue.sender,
               run: (queuedMessage, extra) =>
                 handleMessage(deliverTo, conversationId, queuedMessage, {
                   ...context,
@@ -195,19 +221,6 @@ export function createOrchestratorDispatch(
             }
           }
           await webAdapter.emitLockEvent(conversationId, false);
-          // Clean up uploaded files AFTER handleMessage completes so the AI subprocess
-          // has had a chance to read them. Doing this in the HTTP handler's finally block
-          // would delete files while the fire-and-forget lock handler is still running.
-          // The directory is shared with uploads that have not written their first file yet.
-          if (filesToCleanup) {
-            for (const f of filesToCleanup) {
-              await unlink(f.path).catch((err: NodeJS.ErrnoException) => {
-                if (err.code !== 'ENOENT') {
-                  getLog().warn({ err, filePath: f.path, conversationId }, 'upload.cleanup_failed');
-                }
-              });
-            }
-          }
           // ChessWin (#47): after the answer is saved (the lock release persists it), the
           // parent chat hears the turn is over. Never throws; the parent's dispatch only
           // asks its own lock, so this turn's release is not held up.
@@ -221,7 +234,17 @@ export function createOrchestratorDispatch(
           }
         }
       },
-      queue === undefined || queue.continuation !== undefined ? undefined : { coalesce: true }
+      {
+        // ChessWin (chesswin-factory#46): a drain joins only its own sender's waiting drain.
+        ...(queue === undefined || queue.continuation !== undefined
+          ? {}
+          : { coalesce: drainLockKey(queue.sender) }),
+        // Clean up uploaded files AFTER handleMessage completes so the AI subprocess
+        // has had a chance to read them. Doing this in the HTTP handler's finally block
+        // would delete files while the fire-and-forget lock handler is still running.
+        // After the turn this dispatch started or joined: a joining handler never runs.
+        afterTurn: () => removeUploads(conversationId, filesToCleanup),
+      }
     );
     if (result.status === 'queued-conversation') behind = true;
 

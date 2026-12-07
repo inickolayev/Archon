@@ -4,7 +4,7 @@
  * turn (chesswin-factory#46). A real in-memory SQLite stands behind the queue store; the
  * provider is the channel the inbox hands out, read here as the SDK would read it.
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { setLogLevel } from '@archon/paths';
 import { TURN_MESSAGE_REFUSED_WARNING_CODE, type MessageChunk } from '@archon/provider-contract';
 import type { MessageDelivery } from '../utils/conversation-queue-store';
@@ -28,6 +28,7 @@ const { notifyQueued, openTurnInbox } = await import('./turn-inbox');
 
 const toolDone: MessageChunk = { type: 'tool_call_update', toolCallId: 't1', status: 'completed' };
 const text: MessageChunk = { type: 'agent_message_chunk', text: 'working…' };
+const toolStart: MessageChunk = { type: 'tool_call', toolCallId: 't2', name: 'Bash' };
 const refused: MessageChunk = {
   type: 'warning',
   code: TURN_MESSAGE_REFUSED_WARNING_CODE,
@@ -86,11 +87,44 @@ beforeEach(async () => {
 function open(now: () => number = () => 0): ReturnType<typeof openTurnInbox> {
   return openTurnInbox({
     conversationDbId: 'conv-1',
+    sender: null,
     turnId: 'turn-a',
     recordMessageId: first,
     now,
   });
 }
+
+describe('Реплика по ходу работы — one sender per turn', () => {
+  test('a message from another sender is not handed into the turn; it waits for its own', async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    const inbox = openTurnInbox({
+      conversationDbId: 'conv-1',
+      turnId: 'turn-a',
+      recordMessageId: first,
+      sender: 'ada',
+      now: () => 0,
+    });
+    const provider = received(inbox.attach());
+    const fromBob = (
+      await addMessage('conv-1', 'user', 'from-bob', store.queuedDeliveryMetadata(), 'bob')
+    ).id;
+    const fromAda = (
+      await addMessage('conv-1', 'user', 'from-ada', store.queuedDeliveryMetadata(), 'ada')
+    ).id;
+    notifyQueued('conv-1');
+    await inbox.observe(toolDone);
+    const handed = await provider();
+    expect(handed).toHaveLength(1);
+    expect(handed[0]).toContain('from-ada');
+    expect(handed[0]).not.toContain('from-bob');
+    expect(await delivery(fromBob)).toEqual({ state: 'queued' });
+    expect((await delivery(fromAda))?.state).toBe('delivered');
+    await inbox.close();
+  });
+});
 
 describe('Реплика по ходу работы', () => {
   test('B is handed over at the next step and delivered into the same turn', async () => {
@@ -107,9 +141,11 @@ describe('Реплика по ходу работы', () => {
     expect(handed[0]).toContain('B');
     expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a' });
 
-    await inbox.observe(text);
+    // The agent finishes the step it was in, and starts the next one: that one read B.
+    await inbox.observe(toolDone);
+    await inbox.observe(toolStart);
     await inbox.close();
-    expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a' });
+    expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a', confirmed: true });
   });
 
   test('two messages between steps are handed over together, in order', async () => {
@@ -168,7 +204,85 @@ describe('what the turn did not take goes back to the queue', () => {
   });
 });
 
+describe('Не потерять доставленное (review #46)', () => {
+  test('more text of the same reply is no proof the agent read B: the turn ends, B goes back', async () => {
+    const inbox = open();
+    const provider = received(inbox.attach());
+    const b = await queued('B');
+    await inbox.observe(text);
+    expect(await provider()).toHaveLength(1);
+    // The next delta of the reply that was being written when B was pushed.
+    await inbox.observe({ type: 'agent_message_chunk', text: 'more of the same reply' });
+    await inbox.observe({ type: 'tool_call', toolCallId: 't3', name: 'Read' });
+    await inbox.close();
+    expect(await delivery(b)).toEqual({ state: 'queued' });
+  });
+
+  test('a step that starts after the agent finished one is proof: B stays delivered', async () => {
+    const inbox = open();
+    received(inbox.attach());
+    const b = await queued('B');
+    await inbox.observe(text);
+    await inbox.observe(toolDone);
+    await inbox.observe(text);
+    await inbox.close();
+    expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a', confirmed: true });
+  });
+
+  test('a failure partway through the hand-over gives back what it took, and looks again', async () => {
+    const inbox = open();
+    const provider = received(inbox.attach());
+    const b = await queued('B');
+    const c = await queued('C');
+    const real = store.takeQueued;
+    let calls = 0;
+    const take = spyOn(store, 'takeQueued').mockImplementation(async (...args) => {
+      calls += 1;
+      if (calls === 2) throw new Error('database went away');
+      return real(...args);
+    });
+    try {
+      await inbox.observe(toolDone);
+    } finally {
+      take.mockRestore();
+    }
+    expect(await provider()).toEqual([]);
+    expect(await delivery(b)).toEqual({ state: 'queued' });
+    expect(await delivery(c)).toEqual({ state: 'queued' });
+    // Still dirty: the next step hands both over.
+    await inbox.observe(toolDone);
+    const [handed] = await provider();
+    expect(handed).toContain('B');
+    expect(handed).toContain('C');
+    await inbox.close();
+  });
+});
+
 describe('the turn record', () => {
+  test('a long tool call with no chunks still moves lastActivityAt: the turn is alive', async () => {
+    let now = 0;
+    const inbox = openTurnInbox({
+      conversationDbId: 'conv-1',
+      sender: null,
+      turnId: 'turn-a',
+      recordMessageId: first,
+      now: () => now,
+      activityIntervalMs: 5,
+    });
+    now = 31_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const record = store.readTurn(
+      (
+        await db.query<{ metadata: string }>(
+          'SELECT metadata FROM remote_agent_messages WHERE id = $1',
+          [first]
+        )
+      ).rows[0]?.metadata
+    );
+    expect(record?.lastActivityAt).toBe(new Date(31_000).toISOString());
+    await inbox.close();
+  });
+
   test('lastActivityAt moves with the stream, at most every 30 s', async () => {
     let now = 0;
     const inbox = open(() => now);

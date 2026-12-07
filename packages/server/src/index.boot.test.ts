@@ -316,13 +316,14 @@ const mockRegisterApiRoutes = mock<typeof import('./routes/api').registerApiRout
 }));
 mock.module('./routes/api', () => ({ registerApiRoutes: mockRegisterApiRoutes }));
 // ChessWin (chesswin-factory#46): the start's chat recovery reads the database.
+const mockStartChatTurnRecovery = mock(async (): Promise<void> => undefined);
 mock.module('./chat-turn-recovery', () => ({
   CHAT_TURN_NOTICE_CATEGORY: 'chat_turn_restart',
   chatTurnRecoveryDeps: (): never => {
     throw new Error('chat recovery is not part of boot tests');
   },
   recoverChatTurnsAtStart: async (): Promise<void> => undefined,
-  startChatTurnRecovery: async (): Promise<void> => undefined,
+  startChatTurnRecovery: mockStartChatTurnRecovery,
 }));
 mock.module('./routes/webhooks', () => ({
   registerGiteaWebhookRoute: (): void => undefined,
@@ -658,6 +659,27 @@ describe('server platform composition', () => {
       delete process.env.GITHUB_APP_ID;
       delete process.env.GITHUB_APP_PRIVATE_KEY;
       delete process.env.WEBHOOK_SECRET;
+    }
+  });
+
+  // ChessWin (chesswin-factory#46, review): recovery pushes branches and waits on other
+  // processes; the server is up and answering while it does.
+  test('chat turn recovery runs in the background and does not hold the start', async () => {
+    mockStartChatTurnRecovery.mockClear();
+    mockStartChatTurnRecovery.mockImplementationOnce(() => new Promise<void>(() => undefined));
+    const serveSpy = spyOn(Bun, 'serve').mockImplementation((() => ({
+      port: 43210,
+    })) as unknown as typeof Bun.serve);
+    try {
+      const { startServer } = await import('./index');
+      const started = await Promise.race([
+        startServer({ port: 12345, skipPlatformAdapters: true }).then(() => 'started'),
+        new Promise(resolve => setTimeout(() => resolve('held'), 5_000)),
+      ]);
+      expect(started).toBe('started');
+      expect(mockStartChatTurnRecovery).toHaveBeenCalledTimes(1);
+    } finally {
+      serveSpy.mockRestore();
     }
   });
 

@@ -23,13 +23,14 @@ mock.module('@archon/core/db/connection', () => ({
 const { setConversationParent } = await import('@archon/core/conversations/chat-parent');
 const { addMessage, listMessages } = await import('@archon/core/db/messages');
 const { readDelivery } = await import('@archon/core/utils/chat-turns');
+const { listQueuedMessages } = await import('@archon/core/utils/conversation-queue-store');
 const { notifyParentOfTurn } = await import('./notify-parent');
 
 interface Woken {
   conversationId: string;
   message: string;
   actor: unknown;
-  queue: { conversationDbId: string };
+  queue: { conversationDbId: string; sender: string | null };
 }
 const woken: Woken[] = [];
 const dispatch = async (
@@ -37,7 +38,7 @@ const dispatch = async (
   message: string,
   extra: { actor: unknown },
   _files: undefined,
-  queue: { conversationDbId: string }
+  queue: { conversationDbId: string; sender: string | null }
 ): Promise<void> => {
   woken.push({ conversationId, message, actor: extra.actor, queue });
 };
@@ -95,7 +96,9 @@ describe('Родитель свободен / Родитель отвечает'
     expect(result).toBe('notified');
     const [notice, ...rest] = await userMessages('coordinator');
     expect(rest).toEqual([]);
-    expect(notice?.user_id).toBeNull();
+    // In the name of the person both chats act for (#46: a turn answers one sender): a parent
+    // answering that person takes it into the running turn, not into a turn of its own.
+    expect(notice?.user_id).toBe('user-1');
     expect(meta(notice?.metadata)).toMatchObject({
       source: 'child-turn',
       childConversationId: 'web-developer',
@@ -104,6 +107,10 @@ describe('Родитель свободен / Родитель отвечает'
     // Queued: a free parent starts a turn with it, a parent answering takes it at its next
     // step — the same road as a message a person sends while the chat answers (#46).
     expect(readDelivery(notice?.metadata)).toEqual({ state: 'queued' });
+    // What the turn answering that person hands in at its next step (#46 `turn-inbox.ts`).
+    expect((await listQueuedMessages('coordinator', 'user-1')).map(m => m.id)).toEqual([
+      notice?.id,
+    ]);
     expect(notice?.content).toContain('Я на ветке feat/x.');
     expect(notice?.content).toContain('Ветка «feat/x»: в origin abc1234.');
     expect(woken).toEqual([
@@ -111,7 +118,7 @@ describe('Родитель свободен / Родитель отвечает'
         conversationId: 'web-coordinator',
         message: notice?.content ?? '',
         actor: person,
-        queue: { conversationDbId: 'coordinator' },
+        queue: { conversationDbId: 'coordinator', sender: 'user-1' },
       },
     ]);
   });

@@ -17,6 +17,7 @@ export { persistInboundMessageRow } from '../conversations/inbound-message';
 export { notifyQueued } from '../orchestrator/turn-inbox';
 export { dropAttachments, rememberAttachments } from '../orchestrator/turn-input';
 export {
+  drainLockKey,
   runQueuedTurn,
   type ChatTurnContext,
   type QueuedTurnExtra,
@@ -29,7 +30,12 @@ export {
   type RecoverySummary,
 } from '../orchestrator/turn-continuation';
 export { finishChatBranchTurn } from '../conversations/chat-branch-turn';
-export type { ConversationRef, RunningTurn } from './conversation-queue-store';
+export type {
+  ConversationRef,
+  QueuedFrom,
+  RunningTurn,
+  Sender,
+} from './conversation-queue-store';
 export {
   readTurnModel,
   rememberTurnModel,

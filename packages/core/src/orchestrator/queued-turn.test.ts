@@ -81,6 +81,33 @@ beforeEach(async () => {
   );
 });
 
+describe('runQueuedTurn — one sender per turn', () => {
+  test("a drain takes only its sender's messages; another sender's wait for their own", async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    const ada = (
+      await addMessage('conv-1', 'user', 'from-ada', store.queuedDeliveryMetadata(), 'ada')
+    ).id;
+    const bob = (
+      await addMessage('conv-1', 'user', 'from-bob', store.queuedDeliveryMetadata(), 'bob')
+    ).id;
+    const { runs, run } = recorder();
+    await runQueuedTurn({
+      conversationDbId: 'conv-1',
+      turnId: 'turn-ada',
+      signal: new AbortController().signal,
+      behind: false,
+      sender: 'ada',
+      run,
+    });
+    expect(runs.map(r => r.message)).toEqual(['from-ada']);
+    expect(store.readDelivery(await metadataOf(ada))?.state).toBe('delivered');
+    expect(store.readDelivery(await metadataOf(bob))).toEqual({ state: 'queued' });
+  });
+});
+
 describe('runQueuedTurn', () => {
   test('Ход закончился раньше: B and C are one next turn, B then C, both merged', async () => {
     const b = await queued('message-B');
@@ -88,6 +115,7 @@ describe('runQueuedTurn', () => {
     const { runs, run } = recorder();
     const outcome = await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-next',
       signal: new AbortController().signal,
       behind: true,
@@ -118,6 +146,7 @@ describe('runQueuedTurn', () => {
     const { runs, run } = recorder();
     await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-a',
       signal: new AbortController().signal,
       behind: false,
@@ -135,6 +164,7 @@ describe('runQueuedTurn', () => {
     const { run } = recorder();
     await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-next',
       signal: new AbortController().signal,
       behind: true,
@@ -152,6 +182,7 @@ describe('runQueuedTurn', () => {
     const { runs, run } = recorder();
     const outcome = await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-next',
       signal: new AbortController().signal,
       behind: true,
@@ -169,6 +200,7 @@ describe('runQueuedTurn', () => {
     });
     await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-a',
       signal: stop.signal,
       behind: false,
@@ -189,6 +221,7 @@ describe('runQueuedTurn', () => {
     const { runs, run } = recorder();
     await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-next',
       signal: new AbortController().signal,
       behind: true,

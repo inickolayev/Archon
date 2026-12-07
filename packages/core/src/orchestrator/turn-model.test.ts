@@ -44,6 +44,7 @@ async function turnRanWith(turnId: string): Promise<unknown> {
   let seen: unknown = 'not run';
   await runQueuedTurn({
     conversationDbId: 'conv-1',
+    sender: null,
     turnId,
     signal: new AbortController().signal,
     behind: false,
@@ -67,6 +68,14 @@ describe('the chat remembers its choice', () => {
     expect(await turnModel.readTurnModel('conv-1')).toEqual({ tier: 'small', effort: 'high' });
   });
 
+  test('two changes at once both stay: the merge is one write, not read-then-write', async () => {
+    await Promise.all([
+      turnModel.rememberTurnModel('conv-1', { tier: 'large' }),
+      turnModel.rememberTurnModel('conv-1', { effort: 'max' }),
+    ]);
+    expect(await turnModel.readTurnModel('conv-1')).toEqual({ tier: 'large', effort: 'max' });
+  });
+
   test('/model default forgets the choice', async () => {
     await turnModel.rememberTurnModel('conv-1', { tier: 'large' });
     await turnModel.clearTurnModel('conv-1');
@@ -87,6 +96,7 @@ describe('a turn runs with the choice the chat had when it started', () => {
     let duringA: unknown;
     await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-a',
       signal: new AbortController().signal,
       behind: false,

@@ -13,9 +13,15 @@
  * in Claude Code does; the price is that a message may land one step later.
  *
  * A handed-over message is marked `delivered` at once — so it can no longer be taken back —
- * and is confirmed by the agent's next event. Handed over but not confirmed when the turn
- * ends (it ended first, or was stopped), or refused by the provider's runtime, it goes back
- * to `queued`, and the next turn takes it with the rest.
+ * and is confirmed only by proof the agent read it: the agent finished a step after the
+ * hand-over (a tool returned) and then started another (text, thought or a tool call). More
+ * text of the reply being written when it was pushed proves nothing: the provider reads its
+ * input between steps. Handed over but not confirmed when the turn ends (it ended first, or
+ * was stopped), refused by the provider's runtime, or caught in a hand-over that failed
+ * partway, it goes back to `queued`, and the next turn takes it with the rest. A message the
+ * agent did read in its last step is then answered twice; that is the price of never losing
+ * one (review of #46). A restart that cuts the turn leaves it `delivered` and unconfirmed;
+ * recovery puts it back in the queue (`turn-continuation.ts`).
  */
 import {
   createTurnMessageQueue,
@@ -40,14 +46,13 @@ function getLog(): ReturnType<typeof createLogger> {
 }
 
 /** `lastActivityAt` is written at most this often: it dates an interruption, not a step. */
-const ACTIVITY_WRITE_INTERVAL_MS = 30_000;
+export const ACTIVITY_WRITE_INTERVAL_MS = 30_000;
 
-/** Chunks that show the agent did something after a hand-over. */
+/** Chunks the agent writes: after a finished step, they belong to a step that read its input. */
 const AGENT_ACTIVITY: ReadonlySet<MessageChunk['type']> = new Set([
   'agent_message_chunk',
   'agent_thought_chunk',
   'tool_call',
-  'tool_call_update',
 ]);
 
 /** Chunks that end a step of the agent: a tool returned, or it is writing again. */
@@ -71,6 +76,8 @@ export interface TurnInbox {
 interface Handed {
   messageId: string;
   files: AttachedFile[];
+  /** A step of the agent ended after this was pushed: its next output read it. */
+  stepEnded?: true;
 }
 
 /** Open inboxes by conversation (DB id): at most one turn runs per conversation. */
@@ -88,11 +95,15 @@ export interface TurnInboxInput {
   turnId: string;
   /** The message that carries the turn's record. */
   recordMessageId: string;
+  /** Only this sender's messages are handed in; another sender's wait for their own turn. */
+  sender: store.Sender;
   now?: () => number;
+  /** How often the record is checked for a write when no chunk comes (tests shorten it). */
+  activityIntervalMs?: number;
 }
 
 export function openTurnInbox(input: TurnInboxInput): TurnInbox {
-  const { conversationDbId, turnId, recordMessageId } = input;
+  const { conversationDbId, turnId, recordMessageId, sender } = input;
   const now = input.now ?? Date.now;
   // Dirty from the start: something may have been queued while the turn was being set up.
   const signal = { dirty: true };
@@ -111,27 +122,45 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
     }
   }
 
-  async function handOver(): Promise<void> {
-    if (channel === undefined || closed || !signal.dirty) return;
+  async function handOver(open: TurnMessageQueue): Promise<void> {
     signal.dirty = false;
     const taken: (store.QueuedMessage & { files: AttachedFile[] })[] = [];
-    for (const message of await store.listQueuedMessages(conversationDbId)) {
-      if (await store.takeQueued(message.id, 'delivered', turnId)) {
-        taken.push({ ...message, files: takeAttachments(message.id) });
+    const handed = (): Handed[] => taken.map(m => ({ messageId: m.id, files: m.files }));
+    try {
+      for (const message of await store.listQueuedMessages(conversationDbId, sender)) {
+        if (await store.takeQueued(message.id, 'delivered', turnId)) {
+          taken.push({ ...message, files: takeAttachments(message.id) });
+        }
       }
+      if (taken.length === 0) return;
+      const text = messagesForRunningTurn(
+        taken,
+        taken.flatMap(m => m.files)
+      );
+      if (!open.push(text)) {
+        await giveBack(handed());
+        return;
+      }
+    } catch (error) {
+      // Nothing of this hand-over reached the agent: all of it goes back, and the next step
+      // looks again.
+      signal.dirty = true;
+      await giveBack(handed()).catch((giveBackError: unknown) => {
+        getLog().error({ ...log, err: giveBackError }, 'turn_inbox.give_back_failed');
+      });
+      throw error;
     }
-    if (taken.length === 0) return;
-    const handed = taken.map(m => ({ messageId: m.id, files: m.files }));
-    const text = messagesForRunningTurn(
-      taken,
-      taken.flatMap(m => m.files)
-    );
-    if (!channel.push(text)) {
-      await giveBack(handed);
-      return;
-    }
-    unconfirmed = [...unconfirmed, ...handed];
-    getLog().info({ ...log, count: handed.length }, 'turn_inbox.handed_over');
+    unconfirmed = [...unconfirmed, ...handed()];
+    getLog().info({ ...log, count: taken.length }, 'turn_inbox.handed_over');
+  }
+
+  /** The agent's output after a finished step: what was pushed before it, it has read. */
+  async function confirmRead(): Promise<void> {
+    const read = unconfirmed.filter(h => h.stepEnded === true);
+    if (read.length === 0) return;
+    unconfirmed = unconfirmed.filter(h => h.stepEnded !== true);
+    delivered.push(...read.flatMap(h => h.files));
+    for (const { messageId } of read) await store.confirmDelivered(messageId, turnId);
   }
 
   async function touch(): Promise<void> {
@@ -140,6 +169,15 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
     lastActivityWrite = at;
     await store.touchTurnRecord(recordMessageId, turnId, at);
   }
+
+  // The record moves while the turn is open even through a long tool call with no chunks:
+  // another process on the same database tells a live turn from a cut one by it (review #46).
+  const heartbeat = setInterval(() => {
+    touch().catch((error: unknown) => {
+      getLog().warn({ ...log, err: error }, 'turn_inbox.touch_failed');
+    });
+  }, input.activityIntervalMs ?? ACTIVITY_WRITE_INTERVAL_MS);
+  heartbeat.unref?.();
 
   return {
     attach(): AsyncIterable<string> {
@@ -157,11 +195,13 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
           await giveBack(refused);
           return;
         }
-        if (AGENT_ACTIVITY.has(chunk.type) && unconfirmed.length > 0) {
-          delivered.push(...unconfirmed.flatMap(h => h.files));
-          unconfirmed = [];
+        if (AGENT_ACTIVITY.has(chunk.type)) await confirmRead();
+        if (chunk.type === 'tool_call_update') {
+          unconfirmed = unconfirmed.map(h => ({ ...h, stepEnded: true as const }));
         }
-        if (endsStep(chunk)) await handOver();
+        if (endsStep(chunk) && channel !== undefined && !closed && signal.dirty) {
+          await handOver(channel);
+        }
       } catch (error) {
         // The turn goes on; whatever was not handed over stays queued for the next one.
         getLog().warn({ ...log, err: error }, 'turn_inbox.observe_failed');
@@ -170,6 +210,7 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
 
     async close(): Promise<void> {
       closed = true;
+      clearInterval(heartbeat);
       channel?.close();
       if (openInboxes.get(conversationDbId) === signal) openInboxes.delete(conversationDbId);
       try {

@@ -8,6 +8,11 @@
  * answering takes it at its next step (#46). Only the direct parent is told; the parent's own
  * turn, when it ends, tells its parent in the same way.
  *
+ * The notice is said in the name of the person the chats act for — the parent's owner, else
+ * the child's turn's person: a chat's turn answers one sender (#46), so a parent answering that
+ * person takes the notice into its running turn, and a free one starts its turn as that person.
+ * No new rights: the parent acts for the same person as the child.
+ *
  * The brake: past `maxUnattendedWakes()` machine wakes in a row, the notice is still saved —
  * it waits in the queue for the person's next message — but wakes nobody, and the chat says
  * so once.
@@ -47,7 +52,7 @@ export type ParentDispatch = (
   message: string,
   extra: { actor: RunActor },
   files: undefined,
-  queue: { conversationDbId: string }
+  queue: { conversationDbId: string; sender: string | null }
 ) => Promise<unknown>;
 
 export type NotifyResult = 'notified' | 'held' | 'none';
@@ -68,6 +73,7 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
     turn,
   });
 
+  const person = parent.user_id ?? (end.actor.kind === 'user' ? end.actor.userId : null);
   const limit = maxUnattendedWakes();
   const woken = unattendedWakes(await messageDb.listMessages(parent.id, HISTORY_LIMIT));
   await messageDb.addMessage(
@@ -78,7 +84,8 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
       source: CHILD_TURN_SOURCE,
       childConversationId: child.platform_conversation_id,
       outcome: end.outcome,
-    })
+    }),
+    person ?? undefined
   );
   if (woken >= limit) {
     if (woken === limit) await messageDb.addMessage(parent.id, 'assistant', wakesHeldNotice(limit));
@@ -86,10 +93,10 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
     return 'held';
   }
 
-  const actor: RunActor =
-    parent.user_id !== null ? { kind: 'user', userId: parent.user_id } : end.actor;
+  const actor: RunActor = person !== null ? { kind: 'user', userId: person } : end.actor;
   await dispatch(parent.platform_conversation_id, text, { actor }, undefined, {
     conversationDbId: parent.id,
+    sender: person,
   });
   getLog().info(
     { parentId: parent.id, childId: child.id, outcome: end.outcome },

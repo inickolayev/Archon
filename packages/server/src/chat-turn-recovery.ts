@@ -16,6 +16,7 @@ import {
   recoverChatTurns,
   type ConversationRef,
   type RecoveryDeps,
+  type Sender,
 } from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from './adapters/web';
 import { notifyParentOfTurn, type ChildTurnEnd } from './chat-delegation/notify-parent';
@@ -39,14 +40,17 @@ export interface ChatTurnRecoveryHost {
   interrupted?: (end: ChildTurnEnd) => Promise<unknown>;
 }
 
-function actorOf(conversation: ConversationRef): {
+/** The turn runs in its sender's name; a message without one, in the chat owner's. */
+function actorOf(
+  conversation: ConversationRef,
+  sender: Sender
+): {
   actor: { kind: 'user'; userId: string } | { kind: 'unidentified' };
 } {
+  const userId = sender ?? conversation.userId;
   return {
     actor:
-      conversation.userId !== null && conversation.userId !== undefined
-        ? { kind: 'user', userId: conversation.userId }
-        : { kind: 'unidentified' },
+      userId !== null && userId !== undefined ? { kind: 'user', userId } : { kind: 'unidentified' },
   };
 }
 
@@ -86,9 +90,10 @@ export function chatTurnRecoveryDeps(host: ChatTurnRecoveryHost): RecoveryDeps {
       }
     },
     continueTurn: async turn => {
-      await host.dispatch(turn.platformConversationId, '', actorOf(turn), undefined, {
+      await host.dispatch(turn.platformConversationId, '', actorOf(turn, turn.sender), undefined, {
         conversationDbId: turn.conversationDbId,
         continuation: { recordMessageId: turn.messageId, turnId: turn.record.id },
+        sender: turn.sender,
       });
     },
     interrupted: async turn => {
@@ -96,18 +101,19 @@ export function chatTurnRecoveryDeps(host: ChatTurnRecoveryHost): RecoveryDeps {
         conversationId: turn.platformConversationId,
         turnId: turn.record.id,
         outcome: 'interrupted',
-        actor: actorOf(turn).actor,
+        actor: actorOf(turn, turn.sender).actor,
       });
     },
     drain: async conversation => {
       await host.dispatch(
         conversation.platformConversationId,
         '',
-        actorOf(conversation),
+        actorOf(conversation, conversation.sender),
         undefined,
         {
           conversationDbId: conversation.conversationDbId,
           behind: true,
+          sender: conversation.sender,
         }
       );
     },

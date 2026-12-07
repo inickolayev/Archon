@@ -93,14 +93,20 @@ describe('with chat delegation', () => {
   });
 
   test('a queued turn is told too', async () => {
-    await dispatcher()('web-dev', '', { actor: person }, undefined, { conversationDbId: 'c-1' });
+    await dispatcher()('web-dev', '', { actor: person }, undefined, {
+      conversationDbId: 'c-1',
+      sender: 'user-1',
+    });
     await settled();
     expect(ended.map(e => e.outcome)).toEqual(['answered']);
   });
 
   test('a drain that found nothing was no turn: nobody is told', async () => {
     queueAnswer = 'nothing';
-    await dispatcher()('web-dev', '', { actor: person }, undefined, { conversationDbId: 'c-1' });
+    await dispatcher()('web-dev', '', { actor: person }, undefined, {
+      conversationDbId: 'c-1',
+      sender: 'user-1',
+    });
     await settled();
     expect(ended).toEqual([]);
   });

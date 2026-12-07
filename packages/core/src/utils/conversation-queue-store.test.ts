@@ -122,6 +122,38 @@ describe('message delivery', () => {
   });
 });
 
+describe('queued messages by sender', () => {
+  test('a conversation is found once per sender who has messages waiting', async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    await addMessage('conv-1', 'user', 'A1', store.queuedDeliveryMetadata(), 'ada');
+    await addMessage('conv-1', 'user', 'A2', store.queuedDeliveryMetadata(), 'ada');
+    await addMessage('conv-1', 'user', 'B1', store.queuedDeliveryMetadata(), 'bob');
+    const found = await store.listConversationsWithQueued();
+    expect(found.map(c => `${c.conversationDbId}:${c.sender}`).sort()).toEqual([
+      'conv-1:ada',
+      'conv-1:bob',
+    ]);
+  });
+
+  test("a sender's queue holds only that sender's messages", async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    await addMessage('conv-1', 'user', 'A1', store.queuedDeliveryMetadata(), 'ada');
+    await addMessage('conv-1', 'user', 'B1', store.queuedDeliveryMetadata(), 'bob');
+    await addMessage('conv-1', 'user', 'N1', store.queuedDeliveryMetadata());
+    const contents = async (sender: string | null): Promise<string[]> =>
+      (await store.listQueuedMessages('conv-1', sender)).map(m => m.content);
+    expect(await contents('ada')).toEqual(['A1']);
+    expect(await contents('bob')).toEqual(['B1']);
+    expect(await contents(null)).toEqual(['N1']);
+  });
+});
+
 describe('turn record', () => {
   test('running → answered', async () => {
     const b = await queued('conv-1', 'B');
@@ -131,6 +163,8 @@ describe('turn record', () => {
       state: 'running',
       startedAt: new Date(1_000).toISOString(),
       lastActivityAt: new Date(1_000).toISOString(),
+      // The process that runs it: a start never takes its own turns for cut off.
+      bootId: store.CURRENT_BOOT_ID,
     });
     expect(await store.finishTurnRecord(b, 'turn-a', 'answered')).toBe(true);
     expect(store.readTurn(await metadataOf(b))?.state).toBe('answered');
@@ -184,5 +218,41 @@ describe('turn record', () => {
       platformType: 'telegram',
       record: { id: 'turn-a', state: 'running' },
     });
+  });
+});
+
+describe('the startup scans use an index (review #46)', () => {
+  /** The SQL a store call sends, and SQLite's plan for it. */
+  async function planOf(call: () => Promise<unknown>): Promise<string> {
+    const sent: { sql: string; params: unknown[] }[] = [];
+    const query = db.query.bind(db);
+    db.query = (async (sql: string, params: unknown[] = []) => {
+      sent.push({ sql, params });
+      return query(sql, params);
+    }) as typeof db.query;
+    try {
+      await call();
+    } finally {
+      db.query = query;
+    }
+    const first = sent[0];
+    if (first === undefined) throw new Error('no query sent');
+    // The adapter reads rows only for SELECT; the plan is asked of its bun:sqlite handle.
+    const raw = (db as unknown as { db: import('bun:sqlite').Database }).db;
+    const sql = first.sql.replace(/\$\d+/g, '?');
+    const plan = raw
+      .query<{ detail: string }, never[]>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...(first.params as never[]));
+    return plan.map(row => row.detail).join('\n');
+  }
+
+  test('conversations with queued messages: no full scan of the messages', async () => {
+    const plan = await planOf(() => store.listConversationsWithQueued());
+    expect(plan).toContain('idx_messages_chat_queued');
+  });
+
+  test('cut-off turns: no full scan of the messages', async () => {
+    const plan = await planOf(() => store.listCutOffTurns());
+    expect(plan).toContain('idx_messages_chat_turn_open');
   });
 });

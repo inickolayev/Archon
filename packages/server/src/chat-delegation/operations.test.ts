@@ -65,7 +65,7 @@ interface Dispatched {
   conversationId: string;
   message: string;
   actor: unknown;
-  queue?: { conversationDbId: string };
+  queue?: { conversationDbId: string; sender: string | null };
 }
 const dispatched: Dispatched[] = [];
 const dispatch = (async (
@@ -73,7 +73,7 @@ const dispatch = (async (
   message: string,
   extra: { actor: unknown },
   _files?: unknown,
-  queue?: { conversationDbId: string }
+  queue?: { conversationDbId: string; sender: string | null }
 ) => {
   dispatched.push({ conversationId, message, actor: extra.actor, ...(queue ? { queue } : {}) });
   return { accepted: true, status: 'started', turnId: 'turn-child' };
@@ -186,7 +186,7 @@ describe('create', () => {
         conversationId: created.conversationId,
         message: 'на какой ты ветке?',
         actor: { kind: 'user', userId: 'user-1' },
-        queue: { conversationDbId: created.id },
+        queue: { conversationDbId: created.id, sender: 'user-1' },
       },
     ]);
   });

@@ -345,7 +345,7 @@ export function registerConversationRoutes(
                   message,
                   { actor },
                   undefined,
-                  { conversationDbId: conversation.id }
+                  { conversationDbId: conversation.id, sender: userId ?? null }
                 )),
                 messageId: queuedMessageId,
                 delivery: { state: 'queued' as const },
