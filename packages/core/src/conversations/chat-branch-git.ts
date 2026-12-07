@@ -9,6 +9,8 @@ import { execFileAsync, GitFailure } from '@archon/git';
 export const CHAT_REMOTE = 'origin';
 
 const LOCAL_TIMEOUT_MS = 30_000;
+/** Output git may print before the call fails; listings of big trees exceed Node's 1 MB default. */
+const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 /** Fetch, push and `ls-remote` go over the network. */
 const REMOTE_TIMEOUT_MS = 120_000;
 
@@ -26,7 +28,10 @@ export async function tryGit(
   timeout = LOCAL_TIMEOUT_MS
 ): Promise<GitOutcome> {
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], { timeout });
+    const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], {
+      timeout,
+      maxBuffer: MAX_BUFFER_BYTES,
+    });
     return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };
   } catch (error) {
     if (error instanceof GitFailure) {
