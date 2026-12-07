@@ -39,6 +39,9 @@ export const createConversationBodySchema = z
   .object({
     codebaseId: z.string().optional(),
     message: z.string().optional(),
+    // ChessWin: the chat's working branch, made before the chat answers (chesswin-factory#45).
+    branch: z.string().min(1).optional(),
+    fromBranch: z.string().min(1).optional(),
   })
   .strict()
   .openapi('CreateConversationBody');
@@ -51,6 +54,10 @@ export const createConversationResponseSchema = z
     dispatched: z.boolean().optional(),
     /** The dispatched reply, when a message was given: what a stop names. */
     turnId: z.string().optional(),
+    // ChessWin: where a chat created with `branch` works (chesswin-factory#45).
+    branch: z.string().optional(),
+    workingPath: z.string().optional(),
+    head: z.string().optional(),
   })
   .openapi('CreateConversationResponse');
 

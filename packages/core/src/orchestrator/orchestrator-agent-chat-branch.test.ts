@@ -16,8 +16,10 @@ import {
   mockFinishChatBranchTurn,
   mockGetCodebase,
   mockGetOrCreateConversation,
+  mockHandleCommand,
   mockListCodebases,
   mockLoadConfig,
+  mockParseCommand,
   mockSendQuery,
   operator,
 } from '../test/orchestrator-agent-harness';
@@ -137,5 +139,21 @@ describe('a chat turn on a working branch', () => {
 
     expect(mockEnsureChatBranch).not.toHaveBeenCalled();
     expect(mockFinishChatBranchTurn).not.toHaveBeenCalled();
+  });
+
+  test('/branch is answered by the command handler, without the model', async () => {
+    const platform = makePlatform();
+    mockHandleCommand.mockClear();
+    mockParseCommand.mockImplementationOnce(() => ({
+      command: 'branch',
+      args: ['feat/45-x', '--from', 'main'],
+    }));
+
+    await handleMessage(platform, 'conv-1', '/branch feat/45-x --from main', { actor: operator });
+
+    expect(mockHandleCommand).toHaveBeenCalledTimes(1);
+    expect(mockHandleCommand.mock.calls[0]?.[1]).toBe('/branch feat/45-x --from main');
+    expect(mockSendQuery).not.toHaveBeenCalled();
+    expect(mockEnsureChatBranch).not.toHaveBeenCalled();
   });
 });

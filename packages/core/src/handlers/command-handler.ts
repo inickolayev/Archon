@@ -13,6 +13,7 @@ import { helpCommand, listRegisteredCommands } from './commands/help';
 import { handleStatusCommand } from './commands/status';
 import { handleResetCommand } from './commands/reset';
 import { handleWorktreeCommand } from './commands/worktree';
+import { handleBranchCommand } from './commands/branch';
 import { handleWorkflowCommand } from './commands/workflow';
 import { handleInitCommand } from './commands/init';
 
@@ -42,6 +43,9 @@ export async function handleCommand(
       return handleResetCommand(conversation, actor, operations);
     case 'worktree':
       return handleWorktreeCommand(conversation, args);
+    // ChessWin: the chat's working branch (chesswin-factory#45).
+    case 'branch':
+      return handleBranchCommand(conversation, args);
     case 'workflow':
       return handleWorkflowCommand(operations, conversation, args, surface, actor);
     case 'init':

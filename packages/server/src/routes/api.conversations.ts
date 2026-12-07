@@ -31,6 +31,12 @@ import {
   openApiRouteRegistrar,
 } from './api-route-kit';
 import { toApiConversation } from './api-serializers';
+// ChessWin: a chat created on its working branch (chesswin-factory#45).
+import {
+  bindNewChatBranch,
+  chatBranchFieldsProblem,
+  checkNewChatBranch,
+} from './api.conversations-branch';
 import {
   conversationIdParamsSchema,
   conversationListResponseSchema,
@@ -232,7 +238,14 @@ export function registerConversationRoutes(
   // Accepts optional `message` field for atomic create+send (avoids ghost "Untitled" entries)
   registerOpenApiRoute(createConversationRoute, async c => {
     try {
-      const { codebaseId, message } = getValidatedBody(c, createConversationBodySchema);
+      const { codebaseId, message, branch, fromBranch } = getValidatedBody(
+        c,
+        createConversationBodySchema
+      );
+      // ChessWin: a chat created on its working branch (chesswin-factory#45).
+      const branchFields = { codebaseId, branch, fromBranch };
+      const branchProblem = chatBranchFieldsProblem(branchFields);
+      if (branchProblem !== null) return apiError(c, 400, branchProblem);
       const visibility = await requireConversationVisibility(c);
       if ('error' in visibility) return visibility.error;
       // Under enforcement the strictly resolved caller owns the row; a second,
@@ -249,6 +262,8 @@ export function registerConversationRoutes(
         if (!codebase) {
           return apiError(c, 400, 'Codebase not found', `No codebase with id "${codebaseId}"`);
         }
+        const branchRefusal = await checkNewChatBranch(codebase, branchFields);
+        if (branchRefusal !== null) return apiError(c, 400, branchRefusal);
       }
 
       const conversationId = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -261,6 +276,8 @@ export function registerConversationRoutes(
         userId
       );
       webAdapter.setConversationDbId(conversation.platform_conversation_id, conversation.id);
+      const onBranch = await bindNewChatBranch(conversation, branchFields);
+      if (!onBranch.ok) return apiError(c, onBranch.status, onBranch.reason);
 
       // If message provided, dispatch it atomically (avoids ghost "Untitled" conversations)
       if (message) {
@@ -303,10 +320,15 @@ export function registerConversationRoutes(
           id: conversation.id,
           dispatched: true,
           ...result,
+          ...onBranch.fields,
         });
       }
 
-      return c.json({ conversationId: conversation.platform_conversation_id, id: conversation.id });
+      return c.json({
+        conversationId: conversation.platform_conversation_id,
+        id: conversation.id,
+        ...onBranch.fields,
+      });
     } catch (error) {
       getLog().error({ err: error }, 'create_conversation_failed');
       return apiError(c, 500, 'Failed to create conversation');

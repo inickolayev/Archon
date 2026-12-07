@@ -623,6 +623,8 @@ async function handleDeterministicCommand(
     'commands',
     'init',
     'worktree',
+    // ChessWin: the chat's working branch (chesswin-factory#45).
+    'branch',
   ];
 
   if (!deterministicCommands.includes(command)) return false;

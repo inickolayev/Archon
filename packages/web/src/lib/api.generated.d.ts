@@ -7235,10 +7235,15 @@ export interface components {
       id: string;
       dispatched?: boolean;
       turnId?: string;
+      branch?: string;
+      workingPath?: string;
+      head?: string;
     };
     CreateConversationBody: {
       codebaseId?: string;
       message?: string;
+      branch?: string;
+      fromBranch?: string;
     };
     SuccessResponse: {
       success: boolean;
