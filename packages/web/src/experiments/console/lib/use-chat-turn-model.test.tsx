@@ -34,32 +34,35 @@ afterAll(async () => {
   }
 });
 
-let seen: { choice: TurnModelChoice; setChoice: (next: TurnModelChoice) => void } | undefined;
+let seen: ReturnType<typeof useChatTurnModel> | undefined;
 
 function Probe({
   conversationId,
   load,
+  busy,
 }: {
   conversationId: string | null;
   load: (id: string) => Promise<TurnModelChoice | undefined>;
+  busy: boolean;
 }): ReactElement {
-  seen = useChatTurnModel(conversationId, load);
+  seen = useChatTurnModel(conversationId, load, busy);
   return <span />;
 }
 
 async function mount(
   conversationId: string | null,
-  load: (id: string) => Promise<TurnModelChoice | undefined>
-): Promise<{ rerender: (id: string | null) => Promise<void> }> {
+  load: (id: string) => Promise<TurnModelChoice | undefined>,
+  busy = false
+): Promise<{ rerender: (id: string | null, busy?: boolean) => Promise<void> }> {
   const host = dom.document.createElement('div');
   const root = createRoot(host as unknown as Element);
   await act(async () => {
-    root.render(<Probe conversationId={conversationId} load={load} />);
+    root.render(<Probe conversationId={conversationId} load={load} busy={busy} />);
   });
   return {
-    rerender: async id => {
+    rerender: async (id, nextBusy = false) => {
       await act(async () => {
-        root.render(<Probe conversationId={id} load={load} />);
+        root.render(<Probe conversationId={id} load={load} busy={nextBusy} />);
       });
     },
   };
@@ -97,4 +100,35 @@ test('a failed read leaves the personal default', async () => {
     throw new Error('offline');
   });
   expect(seen?.choice).toEqual({});
+});
+
+test('a send carries only what was changed here: a /model made elsewhere is not undone', async () => {
+  await mount('web-1', async () => ({ tier: 'small', effort: 'low' }));
+  expect(seen?.carried).toEqual({});
+  await act(async () => {
+    seen?.setChoice({ tier: 'large', effort: 'low' });
+  });
+  expect(seen?.choice).toEqual({ tier: 'large', effort: 'low' });
+  expect(seen?.carried).toEqual({ tier: 'large' });
+  await act(async () => {
+    seen?.sent();
+  });
+  expect(seen?.carried).toEqual({});
+  expect(seen?.choice).toEqual({ tier: 'large', effort: 'low' });
+});
+
+test('after a turn the pickers read the chat again, keeping a change not sent yet', async () => {
+  let held: TurnModelChoice = { tier: 'small' };
+  const { rerender } = await mount('web-1', async () => held, true);
+  await rerender('web-1', false);
+  expect(seen?.choice).toEqual({ tier: 'small' });
+  await rerender('web-1', true);
+  await act(async () => {
+    seen?.setChoice({ tier: 'small', effort: 'high' });
+  });
+  // Meanwhile Telegram said `/model large`.
+  held = { tier: 'large' };
+  await rerender('web-1', false);
+  expect(seen?.choice).toEqual({ tier: 'large', effort: 'high' });
+  expect(seen?.carried).toEqual({ effort: 'high' });
 });

@@ -326,8 +326,9 @@ export function ChatPage(): ReactElement {
   // Reveal the raw tool trace inline (toggled from the working indicator).
   const [showTools, setShowTools] = useState(false);
 
-  // ChessWin (chesswin-factory#46): the chat's model tier and effort, carried by each send.
-  const turnModel = useChatTurnModel(activeConvId, loadTurnModel);
+  // ChessWin (chesswin-factory#46): the chat's model tier and effort. A send carries only
+  // what was changed here; the pickers read the chat again once a turn is over.
+  const turnModel = useChatTurnModel(activeConvId, loadTurnModel, busy);
 
   const onSend = (text: string, files?: File[]): void => {
     if (projectId === undefined) return;
@@ -340,7 +341,8 @@ export function ChatPage(): ReactElement {
     void (async (): Promise<void> => {
       try {
         if (activeConvId === null) {
-          const conv = await skill.createConversation(projectId, text, turnModel.choice);
+          const conv = await skill.createConversation(projectId, text, turnModel.carried);
+          turnModel.sent();
           justCreatedRef.current = conv.conversationId;
           // Replace: the unsent `/chat/new` entry is not worth a Back step.
           navigate(chatPath(conv.conversationId), { replace: true });
@@ -357,7 +359,8 @@ export function ChatPage(): ReactElement {
             );
           }
         } else {
-          const sent = await skill.sendMessage(activeConvId, text, files, turnModel.choice);
+          const sent = await skill.sendMessage(activeConvId, text, files, turnModel.carried);
+          turnModel.sent();
           turnIdRef.current = turnToStop(turnIdRef.current, sent, wasBusy);
           invalidate(K.messages(activeConvId));
         }

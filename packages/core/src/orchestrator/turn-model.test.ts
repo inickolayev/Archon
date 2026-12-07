@@ -68,6 +68,14 @@ describe('the chat remembers its choice', () => {
     expect(await turnModel.readTurnModel('conv-1')).toEqual({ tier: 'small', effort: 'high' });
   });
 
+  test('two changes at once both stay: the merge is one write, not read-then-write', async () => {
+    await Promise.all([
+      turnModel.rememberTurnModel('conv-1', { tier: 'large' }),
+      turnModel.rememberTurnModel('conv-1', { effort: 'max' }),
+    ]);
+    expect(await turnModel.readTurnModel('conv-1')).toEqual({ tier: 'large', effort: 'max' });
+  });
+
   test('/model default forgets the choice', async () => {
     await turnModel.rememberTurnModel('conv-1', { tier: 'large' });
     await turnModel.clearTurnModel('conv-1');

@@ -18,7 +18,7 @@ import { providerRegistry } from '@archon/providers';
 import type { SendQueryOptions } from '@archon/providers/types';
 import type { IPlatformAdapter, MessageMetadata } from '../types';
 import { resolvePresetEffort } from '@archon/workflows/model-validation';
-import { pool } from '../db/connection';
+import { getDialect, pool } from '../db/connection';
 import { parseMetadata } from '../utils/conversation-queue-store';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -76,32 +76,36 @@ export async function readTurnModel(
   return toChoice(result.rows[0]?.turn_model);
 }
 
-async function writeTurnModel(
-  conversationDbId: string,
-  choice: TurnModelChoice | undefined
-): Promise<void> {
-  await pool.query('UPDATE remote_agent_conversations SET turn_model = $2 WHERE id = $1', [
-    conversationDbId,
-    choice === undefined ? null : JSON.stringify(choice),
-  ]);
-}
-
-/** Merge a message's choice into the chat's: a field not given keeps its value. */
+/**
+ * Merge a message's choice into the chat's: a field not given keeps its value. One UPDATE
+ * merges in the database, so two changes made at once (a `/model` in Telegram, a picker in
+ * the browser) both stay — a read-then-write would lose one.
+ */
 export async function rememberTurnModel(
   conversationDbId: string,
   choice: TurnModelChoice
 ): Promise<TurnModelChoice | undefined> {
-  if (choice.tier === undefined && choice.effort === undefined) {
-    return readTurnModel(conversationDbId);
+  const patch: TurnModelChoice = {
+    ...(choice.tier !== undefined ? { tier: choice.tier } : {}),
+    ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+  };
+  if (patch.tier !== undefined || patch.effort !== undefined) {
+    // `'{}'` takes the column's type on both databases (JSONB on Postgres, TEXT on SQLite).
+    await pool.query(
+      `UPDATE remote_agent_conversations
+       SET turn_model = ${getDialect().jsonMerge("COALESCE(turn_model, '{}')", 2)}
+       WHERE id = $1`,
+      [conversationDbId, JSON.stringify(patch)]
+    );
   }
-  const merged = { ...(await readTurnModel(conversationDbId)), ...choice };
-  await writeTurnModel(conversationDbId, merged);
-  return merged;
+  return readTurnModel(conversationDbId);
 }
 
 /** Back to the personal default. */
-export function clearTurnModel(conversationDbId: string): Promise<void> {
-  return writeTurnModel(conversationDbId, undefined);
+export async function clearTurnModel(conversationDbId: string): Promise<void> {
+  await pool.query('UPDATE remote_agent_conversations SET turn_model = NULL WHERE id = $1', [
+    conversationDbId,
+  ]);
 }
 
 /**
