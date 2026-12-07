@@ -125,6 +125,8 @@ const OURS: Record<string, string[]> = {
     'packages/core/src/chat-capabilities/source.test.ts',
     'packages/core/src/chat-capabilities/cache.ts',
     'packages/core/src/chat-capabilities/cache.test.ts',
+    'packages/core/src/chat-capabilities/redact.ts',
+    'packages/core/src/chat-capabilities/redact.test.ts',
     'packages/core/src/chat-capabilities/engine-commands.ts',
     'packages/core/src/chat-capabilities/slash-route.ts',
     'packages/core/src/chat-capabilities/slash-route.test.ts',
