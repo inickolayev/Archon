@@ -26,6 +26,8 @@ export type DeliveryState = 'queued' | 'delivered' | 'merged' | 'unqueued';
 export interface MessageDelivery {
   state: DeliveryState;
   turnId?: string;
+  /** `delivered` mid-turn and the agent's output since proves it read it. */
+  confirmed?: true;
 }
 
 export type TurnState = 'running' | 'answered' | 'stopped' | 'interrupted' | 'continued';
@@ -108,6 +110,7 @@ export function readDelivery(metadata: unknown): MessageDelivery | undefined {
   return {
     state: state as DeliveryState,
     ...(typeof delivery.turnId === 'string' ? { turnId: delivery.turnId } : {}),
+    ...(delivery.confirmed === true ? { confirmed: true as const } : {}),
   };
 }
 
@@ -199,6 +202,16 @@ export function returnToQueue(messageId: string, turnId: string): Promise<boolea
   return patchMessage(
     messageId,
     { delivery: { state: 'queued' } },
+    `${deliveryState()} = 'delivered' AND ${getDialect().jsonText('metadata', 'delivery.turnId')} = $3`,
+    [turnId]
+  );
+}
+
+/** Turn `turnId` read a message it was handed mid-turn: a restart no longer gives it back. */
+export function confirmDelivered(messageId: string, turnId: string): Promise<boolean> {
+  return patchMessage(
+    messageId,
+    { delivery: { state: 'delivered', turnId, confirmed: true } },
     `${deliveryState()} = 'delivered' AND ${getDialect().jsonText('metadata', 'delivery.turnId')} = $3`,
     [turnId]
   );

@@ -4,7 +4,7 @@
  * turn (chesswin-factory#46). A real in-memory SQLite stands behind the queue store; the
  * provider is the channel the inbox hands out, read here as the SDK would read it.
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { setLogLevel } from '@archon/paths';
 import { TURN_MESSAGE_REFUSED_WARNING_CODE, type MessageChunk } from '@archon/provider-contract';
 import type { MessageDelivery } from '../utils/conversation-queue-store';
@@ -28,6 +28,7 @@ const { notifyQueued, openTurnInbox } = await import('./turn-inbox');
 
 const toolDone: MessageChunk = { type: 'tool_call_update', toolCallId: 't1', status: 'completed' };
 const text: MessageChunk = { type: 'agent_message_chunk', text: 'working…' };
+const toolStart: MessageChunk = { type: 'tool_call', toolCallId: 't2', name: 'Bash' };
 const refused: MessageChunk = {
   type: 'warning',
   code: TURN_MESSAGE_REFUSED_WARNING_CODE,
@@ -107,9 +108,11 @@ describe('Реплика по ходу работы', () => {
     expect(handed[0]).toContain('B');
     expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a' });
 
-    await inbox.observe(text);
+    // The agent finishes the step it was in, and starts the next one: that one read B.
+    await inbox.observe(toolDone);
+    await inbox.observe(toolStart);
     await inbox.close();
-    expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a' });
+    expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a', confirmed: true });
   });
 
   test('two messages between steps are handed over together, in order', async () => {
@@ -165,6 +168,60 @@ describe('what the turn did not take goes back to the queue', () => {
     await inbox.observe(text);
     await inbox.close();
     expect(await delivery(b)).toEqual({ state: 'queued' });
+  });
+});
+
+describe('Не потерять доставленное (review #46)', () => {
+  test('more text of the same reply is no proof the agent read B: the turn ends, B goes back', async () => {
+    const inbox = open();
+    const provider = received(inbox.attach());
+    const b = await queued('B');
+    await inbox.observe(text);
+    expect(await provider()).toHaveLength(1);
+    // The next delta of the reply that was being written when B was pushed.
+    await inbox.observe({ type: 'agent_message_chunk', text: 'more of the same reply' });
+    await inbox.observe({ type: 'tool_call', toolCallId: 't3', name: 'Read' });
+    await inbox.close();
+    expect(await delivery(b)).toEqual({ state: 'queued' });
+  });
+
+  test('a step that starts after the agent finished one is proof: B stays delivered', async () => {
+    const inbox = open();
+    received(inbox.attach());
+    const b = await queued('B');
+    await inbox.observe(text);
+    await inbox.observe(toolDone);
+    await inbox.observe(text);
+    await inbox.close();
+    expect(await delivery(b)).toEqual({ state: 'delivered', turnId: 'turn-a', confirmed: true });
+  });
+
+  test('a failure partway through the hand-over gives back what it took, and looks again', async () => {
+    const inbox = open();
+    const provider = received(inbox.attach());
+    const b = await queued('B');
+    const c = await queued('C');
+    const real = store.takeQueued;
+    let calls = 0;
+    const take = spyOn(store, 'takeQueued').mockImplementation(async (...args) => {
+      calls += 1;
+      if (calls === 2) throw new Error('database went away');
+      return real(...args);
+    });
+    try {
+      await inbox.observe(toolDone);
+    } finally {
+      take.mockRestore();
+    }
+    expect(await provider()).toEqual([]);
+    expect(await delivery(b)).toEqual({ state: 'queued' });
+    expect(await delivery(c)).toEqual({ state: 'queued' });
+    // Still dirty: the next step hands both over.
+    await inbox.observe(toolDone);
+    const [handed] = await provider();
+    expect(handed).toContain('B');
+    expect(handed).toContain('C');
+    await inbox.close();
   });
 });
 
