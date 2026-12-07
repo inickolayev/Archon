@@ -39,7 +39,8 @@
     "./config/retention-config": "./src/config/retention-config.ts",
     "./conversations/chat-branch-api": "./src/conversations/chat-branch-api.ts",
     "./conversations/chat-parent": "./src/conversations/chat-parent.ts",
-    "./conversations/chat-delegation": "./src/conversations/chat-delegation.ts"
+    "./conversations/chat-delegation": "./src/conversations/chat-delegation.ts",
+    "./conversations/child-turn-notice": "./src/conversations/child-turn-notice.ts"
   },
   "scripts": {
     "test": "bun run ../../scripts/package-tests.ts",

@@ -389,6 +389,7 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
     ['packages/core/src/db/adapters/sqlite-migrations.ts', 'parent_conversation_id'],
     ['packages/core/src/db/conversations.ts', 'parentConversationId'],
     ['packages/core/package.json', './conversations/chat-delegation'],
+    ['packages/core/package.json', './conversations/child-turn-notice'],
     ['packages/core/src/types/index.ts', 'chatOperations?:'],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'chatDelegationTools('],
     ['packages/core/src/orchestrator/turn-continuation.ts', 'deps.interrupted?.('],
