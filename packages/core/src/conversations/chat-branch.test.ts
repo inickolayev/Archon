@@ -180,6 +180,33 @@ describe('a named branch', () => {
     expect(await git(project.repo, 'branch', '--list', autoChatBranchName(onAuto.id))).toBe('');
   });
 
+  test('leaving an automatic branch never deletes it in origin, even with commits there only', async () => {
+    const onAuto = await chatOnAutoBranch();
+    const autoPath = onAuto.cwd as string;
+    const autoBranch = autoChatBranchName(onAuto.id);
+    const pushedElsewhere = await commitFile(autoPath, 'elsewhere.txt', 'x\n');
+    await git(autoPath, 'push', '-q', 'origin', `HEAD:refs/heads/${autoBranch}`);
+    await git(autoPath, 'reset', '-q', '--hard', 'HEAD~1');
+
+    const { result } = await bound(onAuto, 'feat/moved');
+
+    expect(result.ok).toBe(true);
+    expect(await originHead(project.remote, autoBranch)).toBe(pushedElsewhere);
+  });
+
+  test('ignored files that are not secrets are work: the worktree is kept and renamed', async () => {
+    const onAuto = await chatOnAutoBranch();
+    const autoPath = onAuto.cwd as string;
+    await writeFile(join(autoPath, 'notes.log'), 'my findings\n');
+
+    const { result, after } = await bound(onAuto, 'feat/with-notes');
+
+    expect(result.ok).toBe(true);
+    expect(after.cwd).toBe(autoPath);
+    expect(existsSync(join(autoPath, 'notes.log'))).toBe(true);
+    expect(await branchOf(autoPath)).toBe('feat/with-notes');
+  });
+
   test('an automatic branch with commits is renamed and pushed; the old name stays in origin', async () => {
     const onAuto = await chatOnAutoBranch();
     const auto = autoChatBranchName(onAuto.id);

@@ -42,7 +42,7 @@ import {
 } from './chat-branch-git';
 import { findActiveEnvOnBranch, renameEnvBranch } from './chat-branch-store';
 import { checkBranchOwner, takeOverEnv } from './chat-branch-owner';
-import { prepareChatWorktree } from './chat-branch-secrets';
+import { ignoredWorkPaths, prepareChatWorktree } from './chat-branch-secrets';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
@@ -169,10 +169,11 @@ async function protectedBranches(codebase: Codebase): Promise<Set<string>> {
  * Bind a chat to the branch `request` names: `/branch`, the REST and MCP chat creation,
  * and the web's branch field all come here.
  *
- * A chat on its automatic branch with nothing of its own moves to the named branch, and
- * the automatic one goes. With commits (or edits) of its own, its branch is renamed in the
- * same worktree and pushed; the old name stays in origin, because deleting a remote ref is
- * the one step here nothing can undo. A chat already on a named branch stays there: a
+ * A chat on its automatic branch with nothing of its own (no commits, no edits, no ignored
+ * files that are not secrets) moves to the named branch, and the automatic worktree and
+ * local branch go. With work of its own, its branch is renamed in the same worktree and
+ * pushed. Either way the old name stays in origin, because deleting a remote ref is the one
+ * step here nothing can undo. A chat already on a named branch stays there: a
  * different branch is a different task, which is a new chat.
  */
 export async function bindChatBranch(
@@ -311,7 +312,11 @@ async function moveOffAutoBranch(
 ): Promise<ChatBranchResult> {
   const worktree = auto.working_path;
   const own = await countOwnCommits(worktree, auto.branch_name);
-  if (own === 0 && !(await isDirty(worktree))) {
+  const nothingOwn =
+    own === 0 &&
+    !(await isDirty(worktree)) &&
+    (await ignoredWorkPaths(worktree, codebase.default_cwd)).length === 0;
+  if (nothingOwn) {
     await removeAutoEnv(auto, codebase);
     await db.updateConversation(conversation.id, { isolation_env_id: null, cwd: null });
     return attachBranch({ ...conversation, isolation_env_id: null, cwd: null }, codebase, request);
@@ -319,17 +324,19 @@ async function moveOffAutoBranch(
   return renameAutoBranch(conversation, codebase, auto, request.branch);
 }
 
-/** The automatic branch holds nothing: its worktree, its local branch and its empty push go. */
+/**
+ * The automatic branch holds nothing here: its worktree and its local branch go. Its copy in
+ * origin, if any, stays: deleting a remote ref cannot be undone, and origin may hold commits
+ * this worktree never had.
+ */
 async function removeAutoEnv(auto: IsolationEnvironmentRow, codebase: Codebase): Promise<void> {
   const repo = codebase.default_cwd;
-  const pushed = (await remoteBranchHead(repo, auto.branch_name)) !== null;
   await isolationEnvDb.withWorktreeRegistration(auto, async markDestroyed => {
     const result = await getIsolationProvider().destroy(auto.working_path, {
       canonicalRepoPath: toRepoPath(repo),
       creationId: readWorktreeCreationId(auto.metadata) ?? undefined,
       branchName: toBranchName(auto.branch_name),
-      deleteRemoteBranch: pushed,
-      remote: CHAT_REMOTE,
+      deleteRemoteBranch: false,
     });
     if (!result.worktreeRemoved || !result.directoryClean) {
       throw new Error(

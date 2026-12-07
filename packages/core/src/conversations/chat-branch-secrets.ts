@@ -148,6 +148,28 @@ function matchesPattern(path: string, pattern: string): boolean {
   return false;
 }
 
+/**
+ * Files git ignores in `worktree` that are not among the WIP-excluded paths: build output,
+ * logs, notes. Not work git would commit, but work all the same, which removing the
+ * worktree would lose.
+ */
+export async function ignoredWorkPaths(worktree: string, repo: string): Promise<string[]> {
+  const patterns = await wipExcludedPatterns(repo);
+  const listed = await runGit(worktree, [
+    'ls-files',
+    '-z',
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+  ]);
+  const ignored = listed
+    .split('\0')
+    .map(path => path.replace(/\/+$/, ''))
+    .filter(path => path.length > 0);
+  const excluded = new Set(wipExcludedPaths(ignored, patterns));
+  return ignored.filter(path => !excluded.has(path));
+}
+
 /** The staged paths the WIP commit must not carry. */
 export function wipExcludedPaths(paths: readonly string[], patterns: readonly string[]): string[] {
   return paths.filter(path => patterns.some(pattern => matchesPattern(path, pattern)));
