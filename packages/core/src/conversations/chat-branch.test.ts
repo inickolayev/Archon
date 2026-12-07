@@ -228,6 +228,30 @@ describe('a named branch', () => {
     );
   });
 
+  test('a rename the database refuses is undone in git, so the chat keeps pushing', async () => {
+    const onAuto = await chatOnAutoBranch();
+    const autoPath = onAuto.cwd as string;
+    const autoBranch = autoChatBranchName(onAuto.id);
+    await commitFile(autoPath, 'work.txt', 'work\n');
+    // Another active environment already holds the workflow id the renamed one needs.
+    await db.query(
+      `INSERT INTO remote_agent_isolation_environments
+         (id, codebase_id, workflow_type, workflow_id, working_path, branch_name)
+       VALUES ('blocker', $1, 'task', 'chat:feat/blocked', '/nowhere', 'unrelated')`,
+      [codebase.id]
+    );
+
+    const { result, after } = await bound(onAuto, 'feat/blocked');
+
+    expect(result.ok).toBe(false);
+    expect(await branchOf(autoPath)).toBe(autoBranch);
+    expect(await git(autoPath, 'config', `branch.${autoBranch}.merge`)).toBe(
+      `refs/heads/${autoBranch}`
+    );
+    expect(await git(project.repo, 'branch', '--list', 'feat/blocked')).toBe('');
+    expect(after).toMatchObject({ cwd: autoPath, isolation_env_id: onAuto.isolation_env_id });
+  });
+
   test('an automatic branch with commits is not merged into a branch that already exists', async () => {
     await git(project.repo, 'push', '-q', 'origin', 'main:refs/heads/feat/9-x');
     const onAuto = await chatOnAutoBranch();

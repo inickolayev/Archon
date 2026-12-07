@@ -364,9 +364,8 @@ async function renameAutoBranch(
     );
   }
   const worktree = auto.working_path;
-  await runGit(worktree, ['branch', '-m', auto.branch_name, branch]);
-  await setUpstream(worktree, branch);
-  await renameEnvBranch(auto.id, branch, `chat:${branch}`);
+  const renamed = await renameInGitAndRecord(worktree, auto, branch);
+  if (renamed !== null) return refuse(renamed);
   const pushed = await tryGit(
     worktree,
     ['push', '--no-verify', CHAT_REMOTE, `HEAD:refs/heads/${branch}`],
@@ -383,4 +382,28 @@ async function renameAutoBranch(
     ? `«${branch}» запушена; «${auto.branch_name}» в origin остаётся.`
     : `Пуш «${branch}» не прошёл (${lastLine(pushed.stderr)}); его повторит конец следующего хода. «${auto.branch_name}» в origin остаётся.`;
   return { ...result, message: `${result.message}\n${tail}` };
+}
+
+/**
+ * Rename the branch in git, point its upstream at the new name, and record it. If any step
+ * fails, git is put back as it was: a worktree on a branch its environment does not name
+ * would never push again. Returns the refusal, or null when all three steps held.
+ */
+async function renameInGitAndRecord(
+  worktree: string,
+  auto: IsolationEnvironmentRow,
+  branch: string
+): Promise<string | null> {
+  await runGit(worktree, ['branch', '-m', auto.branch_name, branch]);
+  try {
+    await setUpstream(worktree, branch);
+    await renameEnvBranch(auto.id, branch, `chat:${branch}`);
+    return null;
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    getLog().error({ err, envId: auto.id, branch }, 'chat_branch.rename_failed');
+    await runGit(worktree, ['branch', '-m', branch, auto.branch_name]);
+    await setUpstream(worktree, auto.branch_name);
+    return `ветку «${auto.branch_name}» не удалось переименовать в «${branch}» (${err.message}); всё оставлено как было`;
+  }
 }
