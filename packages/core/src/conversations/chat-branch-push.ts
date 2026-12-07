@@ -26,11 +26,13 @@ import {
   currentBranch,
   isDirty,
   lastLine,
+  originDefaultBranch,
   REMOTE_TIMEOUT_MS,
   runGit,
   tryGit,
 } from './chat-branch-git';
 import { SECRET_PATTERNS, wipExcludedPaths, wipExcludedPatterns } from './chat-branch-secrets';
+import { loadWorktreeConfig } from '../workflows/worktree-setup';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
@@ -44,6 +46,8 @@ export interface ChatBranchPushInput {
   /** The project's base tree, whose `worktree:` config names the copied and linked paths. */
   repo: string;
   turnId: string;
+  /** The project's default branch as the engine recorded it; never pushed to. */
+  defaultBranch?: string;
 }
 
 export interface ChatBranchPush {
@@ -81,6 +85,16 @@ export async function pushChatBranch(input: ChatBranchPushInput): Promise<ChatBr
     };
   }
 
+  if (await isProtectedBranch(input)) {
+    return {
+      pushed: false,
+      skipped: [],
+      line:
+        `Ветка «${branch}»: ветку по умолчанию проекта чат не пушит. ` +
+        'Ничего не закоммичено и не запушено: привяжите чат к рабочей ветке (/branch).',
+    };
+  }
+
   const wip = await commitLeftovers(input);
   const delivery = await deliver(input);
   const parts = [deliveryLine(branch, delivery, wip.commit)];
@@ -94,6 +108,36 @@ export async function pushChatBranch(input: ChatBranchPushInput): Promise<ChatBr
     skipped: wip.skipped,
     ...(wip.commit !== undefined ? { wipCommit: wip.commit } : {}),
   };
+}
+
+/**
+ * Whether `branch` is one a chat must never push to: origin's default as origin says it now
+ * (the recorded `origin/HEAD` and the project row can both be stale), as git last recorded
+ * it, the project's recorded default, or its `worktree.baseBranch`.
+ */
+async function isProtectedBranch({
+  worktree,
+  branch,
+  repo,
+  defaultBranch,
+}: ChatBranchPushInput): Promise<boolean> {
+  const [live, recorded, config] = await Promise.all([
+    liveOriginDefault(worktree),
+    originDefaultBranch(repo),
+    loadWorktreeConfig(repo).catch(() => null),
+  ]);
+  return [live, recorded, defaultBranch, config?.baseBranch].includes(branch);
+}
+
+/** The branch origin's HEAD points at, asked of origin; null when it does not say. */
+async function liveOriginDefault(worktree: string): Promise<string | null> {
+  const listed = await tryGit(
+    worktree,
+    ['ls-remote', '--symref', CHAT_REMOTE, 'HEAD'],
+    REMOTE_TIMEOUT_MS
+  );
+  const match = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(listed.stdout);
+  return listed.ok && match?.[1] !== undefined ? match[1] : null;
 }
 
 interface Leftovers {
@@ -309,6 +353,7 @@ export async function finishChatBranchTurn(
       branch: env.branch_name,
       repo: codebase.default_cwd,
       turnId: randomUUID().slice(0, 8),
+      ...(codebase.default_branch ? { defaultBranch: codebase.default_branch } : {}),
     });
     getLog().info(
       {

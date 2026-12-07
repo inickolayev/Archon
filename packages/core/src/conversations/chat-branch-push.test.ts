@@ -348,6 +348,37 @@ describe('a copied directory', () => {
   });
 });
 
+describe('a chat never pushes to a protected branch', () => {
+  test("origin's default branch, read live: the push is refused and said", async () => {
+    await commitFile(worktree, 'one.txt', '1\n');
+    await afterTurn();
+    // origin now calls the chat's branch its default; the local origin/HEAD still says main.
+    await git(project.remote, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`);
+    const before = await originHead(project.remote, branch);
+    await commitFile(worktree, 'two.txt', '2\n');
+
+    const refused = await afterTurn('t2');
+
+    expect(refused.pushed).toBe(false);
+    expect(refused.line).toContain('ветку по умолчанию');
+    expect(await originHead(project.remote, branch)).toBe(before);
+  });
+
+  test("the project's worktree.baseBranch: the push is refused and said", async () => {
+    await writeFile(
+      join(project.repo, '.archon', 'config.yaml'),
+      `worktree:\n  path: .worktrees\n  baseBranch: ${branch}\n`
+    );
+    await commitFile(worktree, 'one.txt', '1\n');
+
+    const refused = await afterTurn();
+
+    expect(refused.pushed).toBe(false);
+    expect(refused.line).toContain('ветку по умолчанию');
+    expect(await originHead(project.remote, branch)).toBe('');
+  });
+});
+
 describe('a secret in a commit never reaches origin', () => {
   test.each([
     ['a key the agent forced in', 'deploy.pem'],
