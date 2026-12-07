@@ -49,6 +49,7 @@ import { ensureArchonWorkspacesPath } from '@archon/paths';
 import type { ResolvedWorkflow, WorkflowWithSource } from '@archon/workflows/schemas/workflow';
 import { loadConfig } from '../config/config-loader';
 import { reportUnpushedWorkInSource } from './post-message-reminder';
+import { ensureChatBranch } from '../conversations/chat-branch-turn';
 import { getLog } from './agent-log';
 import {
   type ChatTurn,
@@ -256,6 +257,8 @@ export async function handleMessage(
       workflowContext,
       pausedGateContext
     );
+    // ChessWin: a chat of a git project works on its own branch (chesswin-factory#45).
+    conversation = await ensureChatBranch(conversation, codebases);
     const cwd = await resolveChatCwd(conversation, codebases);
 
     // 4. Update activity and get/create session
