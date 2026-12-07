@@ -2,15 +2,20 @@
  * ChessWin (chesswin-factory#46): a Telegram message saved queued is answered from the queue,
  * the same way a message typed in the browser is (`api-message-dispatch.ts`).
  *
- * The dispatch joins the conversation's one waiting drain; a turn running now takes the
- * message at its next step. The phone's status line belongs to the turn that runs, not to
+ * The dispatch joins the conversation's waiting drain of the same sender; a turn of that
+ * sender running now takes the message at its next step. The phone's status line belongs to the turn that runs, not to
  * the message: a message that joins a waiting drain, or goes into the running turn, has no
  * turn of its own to show. So the line of this message (up only while a recording was being
  * transcribed) is taken down here, and the drain puts up its own when it starts.
  */
 import type { TelegramAdapter } from '@archon/adapters';
 import { handleMessage, type AttachedFile, type ConversationLockManager } from '@archon/core';
-import { notifyQueued, rememberAttachments, runQueuedTurn } from '@archon/core/utils/chat-turns';
+import {
+  drainLockKey,
+  notifyQueued,
+  rememberAttachments,
+  runQueuedTurn,
+} from '@archon/core/utils/chat-turns';
 import type { IPlatformAdapter } from '@archon/core';
 import { createMessageErrorHandler } from '../chat-host/inbound';
 import { getLog } from '../server-log';
@@ -38,6 +43,7 @@ export async function dispatchQueuedTelegramMessage(message: QueuedTelegramMessa
   notifyQueued(conversationDbId);
   await message.messageStatus?.clear();
   let behind = false;
+  const sender = message.userId ?? null;
   const actor = message.userId
     ? { kind: 'user' as const, userId: message.userId }
     : { kind: 'unidentified' as const };
@@ -52,6 +58,7 @@ export async function dispatchQueuedTelegramMessage(message: QueuedTelegramMessa
             turnId,
             signal,
             behind,
+            sender,
             run: (text, extra) => {
               status?.begin();
               return handleMessage(withTurnStatus(mirrored, status), conversationId, text, {
@@ -67,7 +74,7 @@ export async function dispatchQueuedTelegramMessage(message: QueuedTelegramMessa
           await status?.clear();
         }
       },
-      { coalesce: true }
+      { coalesce: drainLockKey(sender) }
     );
     if (result.status === 'queued-conversation') behind = true;
   } catch (err) {

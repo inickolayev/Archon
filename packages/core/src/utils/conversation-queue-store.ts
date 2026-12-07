@@ -66,9 +66,23 @@ export interface ConversationRef {
   userId: string | null;
 }
 
+/**
+ * Who sent a message (`user_id`; null for an unidentified sender). A chat turn answers one
+ * sender's messages and runs in that sender's name: another sender's wait for a turn of their
+ * own (chesswin-factory#46).
+ */
+export type Sender = string | null;
+
+/** A conversation with messages waiting from `sender`. */
+export interface QueuedFrom extends ConversationRef {
+  sender: Sender;
+}
+
 export interface RunningTurn extends ConversationRef {
   messageId: string;
   record: TurnRecord;
+  /** The sender of the message that started the turn. */
+  sender: Sender;
 }
 
 const DELIVERY_STATES: readonly DeliveryState[] = ['queued', 'delivered', 'merged', 'unqueued'];
@@ -162,8 +176,11 @@ async function patchMessage(
   return result.rowCount > 0;
 }
 
-/** A conversation's queued user messages, oldest first. */
-export async function listQueuedMessages(conversationDbId: string): Promise<QueuedMessage[]> {
+/** A conversation's queued user messages, oldest first; only `sender`'s when given. */
+export async function listQueuedMessages(
+  conversationDbId: string,
+  sender?: Sender
+): Promise<QueuedMessage[]> {
   const dialect = getDialect();
   const result = await pool.query<{
     id: string;
@@ -179,14 +196,16 @@ export async function listQueuedMessages(conversationDbId: string): Promise<Queu
      ORDER BY created_at ASC, ${dialect.messageOrderTieBreaker} ASC`,
     [conversationDbId]
   );
-  return result.rows.map(row => ({
-    id: row.id,
-    conversationDbId: row.conversation_id,
-    content: row.content,
-    createdAt: row.created_at,
-    userId: row.user_id,
-    metadata: parseMetadata(row.metadata),
-  }));
+  return result.rows
+    .filter(row => sender === undefined || row.user_id === sender)
+    .map(row => ({
+      id: row.id,
+      conversationDbId: row.conversation_id,
+      content: row.content,
+      createdAt: row.created_at,
+      userId: row.user_id,
+      metadata: parseMetadata(row.metadata),
+    }));
 }
 
 export async function countQueued(conversationDbId: string): Promise<number> {
@@ -270,15 +289,17 @@ export async function unqueueMessage(
   return found.rows.length > 0 ? 'not_queued' : 'not_found';
 }
 
-/** Conversations that have at least one queued message. */
-export async function listConversationsWithQueued(): Promise<ConversationRef[]> {
+/** Conversations that have at least one queued message: once per sender. */
+export async function listConversationsWithQueued(): Promise<QueuedFrom[]> {
   const result = await pool.query<{
     id: string;
     platform_conversation_id: string;
     platform_type: string;
     user_id: string | null;
+    sender_id: string | null;
   }>(
-    `SELECT DISTINCT c.id, c.platform_conversation_id, c.platform_type, c.user_id
+    `SELECT DISTINCT c.id, c.platform_conversation_id, c.platform_type, c.user_id,
+            m.user_id AS sender_id
      FROM remote_agent_messages m
      JOIN remote_agent_conversations c ON c.id = m.conversation_id
      WHERE m.role = 'user' AND ${deliveryState('m.metadata')} = 'queued' AND c.deleted_at IS NULL`,
@@ -289,6 +310,7 @@ export async function listConversationsWithQueued(): Promise<ConversationRef[]> 
     platformConversationId: row.platform_conversation_id,
     platformType: row.platform_type,
     userId: row.user_id,
+    sender: row.sender_id,
   }));
 }
 
@@ -417,9 +439,10 @@ export async function listCutOffTurns(): Promise<RunningTurn[]> {
     platform_conversation_id: string;
     platform_type: string;
     user_id: string | null;
+    sender_id: string | null;
   }>(
     `SELECT m.id AS message_id, m.metadata, c.id, c.platform_conversation_id, c.platform_type,
-            c.user_id
+            c.user_id, m.user_id AS sender_id
      FROM remote_agent_messages m
      JOIN remote_agent_conversations c ON c.id = m.conversation_id
      WHERE m.role = 'user' AND ${turnField('state', 'm.metadata')} IN ('running', 'continued')
@@ -437,6 +460,7 @@ export async function listCutOffTurns(): Promise<RunningTurn[]> {
         platformConversationId: row.platform_conversation_id,
         platformType: row.platform_type,
         userId: row.user_id,
+        sender: row.sender_id,
       },
     ];
   });

@@ -87,11 +87,44 @@ beforeEach(async () => {
 function open(now: () => number = () => 0): ReturnType<typeof openTurnInbox> {
   return openTurnInbox({
     conversationDbId: 'conv-1',
+    sender: null,
     turnId: 'turn-a',
     recordMessageId: first,
     now,
   });
 }
+
+describe('Реплика по ходу работы — one sender per turn', () => {
+  test('a message from another sender is not handed into the turn; it waits for its own', async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    const inbox = openTurnInbox({
+      conversationDbId: 'conv-1',
+      turnId: 'turn-a',
+      recordMessageId: first,
+      sender: 'ada',
+      now: () => 0,
+    });
+    const provider = received(inbox.attach());
+    const fromBob = (
+      await addMessage('conv-1', 'user', 'from-bob', store.queuedDeliveryMetadata(), 'bob')
+    ).id;
+    const fromAda = (
+      await addMessage('conv-1', 'user', 'from-ada', store.queuedDeliveryMetadata(), 'ada')
+    ).id;
+    notifyQueued('conv-1');
+    await inbox.observe(toolDone);
+    const handed = await provider();
+    expect(handed).toHaveLength(1);
+    expect(handed[0]).toContain('from-ada');
+    expect(handed[0]).not.toContain('from-bob');
+    expect(await delivery(fromBob)).toEqual({ state: 'queued' });
+    expect((await delivery(fromAda))?.state).toBe('delivered');
+    await inbox.close();
+  });
+});
 
 describe('Реплика по ходу работы', () => {
   test('B is handed over at the next step and delivered into the same turn', async () => {
@@ -230,6 +263,7 @@ describe('the turn record', () => {
     let now = 0;
     const inbox = openTurnInbox({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-a',
       recordMessageId: first,
       now: () => now,

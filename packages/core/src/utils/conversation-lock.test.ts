@@ -427,6 +427,55 @@ describe('ConversationLockManager — one waiting drain per conversation', () =>
   });
 });
 
+// ChessWin (chesswin-factory#46, review): a merged turn runs in one person's name.
+describe('ConversationLockManager — coalescing by sender', () => {
+  test('drains of two people do not merge: each waits as its own turn', async () => {
+    const manager = new ConversationLockManager(10);
+    const log: string[] = [];
+    const running = gate(log, 'running');
+    const ada = gate(log, 'ada');
+    const bob = gate(log, 'bob');
+    await manager.acquireLock('conv-a', running.handler);
+    const first = await manager.acquireLock('conv-a', ada.handler, { coalesce: 'user:ada' });
+    const second = await manager.acquireLock('conv-a', bob.handler, { coalesce: 'user:bob' });
+    expect(second.turnId).not.toBe(first.turnId);
+    expect(manager.getStats().queuedTotal).toBe(2);
+    running.release();
+    await drainUntilStarted(log, 2);
+    ada.release();
+    await drainUntilStarted(log, 3);
+    bob.release();
+    await drainUntilIdle(manager);
+    expect(log).toEqual(['running', 'ada', 'bob']);
+  });
+
+  test('a caller that joins a waiting drain still has its own cleanup run after that turn', async () => {
+    const manager = new ConversationLockManager(10);
+    const log: string[] = [];
+    const running = gate(log, 'running');
+    const drain = gate(log, 'drain');
+    const extra = gate(log, 'extra');
+    await manager.acquireLock('conv-a', running.handler);
+    await manager.acquireLock('conv-a', drain.handler, {
+      coalesce: 'user:ada',
+      afterTurn: async () => {
+        log.push('cleanup-1');
+      },
+    });
+    await manager.acquireLock('conv-a', extra.handler, {
+      coalesce: 'user:ada',
+      afterTurn: async () => {
+        log.push('cleanup-2');
+      },
+    });
+    running.release();
+    await drainUntilStarted(log, 2);
+    drain.release();
+    await drainUntilIdle(manager);
+    expect(log).toEqual(['running', 'drain', 'cleanup-1', 'cleanup-2']);
+  });
+});
+
 // ChessWin (chesswin-factory#46): what a chat's state reads — is it answering, which turn.
 describe('ConversationLockManager — the running turn of a conversation', () => {
   test('names the active turn while it runs, and nothing once it ended', async () => {

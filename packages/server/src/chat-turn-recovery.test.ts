@@ -88,6 +88,8 @@ describe('recoverChatTurnsAtStart', () => {
         queue: {
           conversationDbId: 'conv-tg',
           continuation: { recordMessageId: a.id, turnId: 'turn-a' },
+          // The record message was written without a sender.
+          sender: null,
         },
       },
     ]);
@@ -105,10 +107,26 @@ describe('recoverChatTurnsAtStart', () => {
       {
         conversationId: 'web-1',
         actor: { kind: 'unidentified' },
-        queue: { conversationDbId: 'conv-web', behind: true },
+        queue: { conversationDbId: 'conv-web', behind: true, sender: null },
       },
     ]);
     expect(telegramSent).toEqual([]);
+  });
+
+  test('each sender with messages waiting gets a drain of their own, in their name', async () => {
+    await db.query(`INSERT INTO remote_agent_users (id, display_name) VALUES ('user-8', 'Bo')`, []);
+    await addMessage('conv-tg', 'user', 'from-op', store.queuedDeliveryMetadata(), 'user-7');
+    await addMessage('conv-tg', 'user', 'from-bo', store.queuedDeliveryMetadata(), 'user-8');
+    await recoverChatTurnsAtStart({ dispatch, getTelegramAdapter: () => telegram });
+    expect(
+      dispatched.map(d => ({ actor: d.actor, sender: (d.queue as { sender: unknown }).sender }))
+    ).toEqual(
+      expect.arrayContaining([
+        { actor: { kind: 'user', userId: 'user-7' }, sender: 'user-7' },
+        { actor: { kind: 'user', userId: 'user-8' }, sender: 'user-8' },
+      ])
+    );
+    expect(dispatched).toHaveLength(2);
   });
 
   test('never throws: a failing dispatch is logged and the server starts', async () => {

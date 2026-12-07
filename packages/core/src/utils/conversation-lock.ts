@@ -24,18 +24,47 @@ interface QueuedMessage {
   handler: LockHandler;
   turnId: string;
   timestamp: number;
-  /** ChessWin (chesswin-factory#46): a later coalescing acquisition joins this entry. */
-  coalesce?: boolean;
+  /** ChessWin (chesswin-factory#46): a later acquisition with this key joins this entry. */
+  coalesce?: string;
+  /** ChessWin (chesswin-factory#46): what every acquisition of this entry runs after it. */
+  afterTurn?: readonly AfterTurn[];
 }
+
+type AfterTurn = () => Promise<void>;
 
 /**
  * ChessWin (chesswin-factory#46): `coalesce` — the handler takes whatever is waiting for the
  * conversation when it starts (the queued-message drain), so a second one waiting behind the
  * same turn would find nothing. A coalescing acquisition joins the conversation's waiting
- * coalescing entry and answers with its turn id.
+ * entry with the same key (`true` is one shared key) and answers with its turn id; drains
+ * of different senders carry different keys, so a merged turn runs in one person's name.
+ * `afterTurn` runs after the turn the acquisition started or joined — a joining caller's
+ * own cleanup is not lost with its handler.
  */
 export interface LockOptions {
-  coalesce?: boolean;
+  coalesce?: boolean | string;
+  afterTurn?: AfterTurn;
+}
+
+function coalesceKey(options: LockOptions | undefined): string | undefined {
+  if (options?.coalesce === true) return '';
+  return typeof options?.coalesce === 'string' ? options.coalesce : undefined;
+}
+
+/** The handler, then each caller's `afterTurn`, whatever the handler did. */
+function withAfterTurn(handler: LockHandler, afterTurn: readonly AfterTurn[]): LockHandler {
+  if (afterTurn.length === 0) return handler;
+  return async (signal, turnId) => {
+    try {
+      await handler(signal, turnId);
+    } finally {
+      for (const after of afterTurn) {
+        await after().catch((error: unknown) => {
+          getLog().error({ err: error, turnId }, 'after_turn_failed');
+        });
+      }
+    }
+  };
 }
 
 /**
@@ -116,7 +145,13 @@ export class ConversationLockManager {
     handler: LockHandler,
     options?: LockOptions
   ): Promise<LockAcquisitionResult> {
-    return this.admit(conversationId, handler, randomUUID(), options?.coalesce === true);
+    return this.admit(
+      conversationId,
+      handler,
+      randomUUID(),
+      coalesceKey(options),
+      options?.afterTurn === undefined ? [] : [options.afterTurn]
+    );
   }
 
   /** Start or queue one turn; a queued turn keeps the id its acquisition returned. */
@@ -124,18 +159,19 @@ export class ConversationLockManager {
     conversationId: string,
     handler: LockHandler,
     turnId: string,
-    coalesce = false
+    coalesce?: string,
+    afterTurn: readonly AfterTurn[] = []
   ): Promise<LockAcquisitionResult> {
     // Check if conversation already active - queue if yes
     if (this.activeConversations.has(conversationId)) {
-      const waiting = this.queueMessage(conversationId, handler, turnId, coalesce);
+      const waiting = this.queueMessage(conversationId, handler, turnId, coalesce, afterTurn);
       return { status: 'queued-conversation', turnId: waiting };
     }
 
     // Check if at max capacity - queue if yes
     if (this.activeConversations.size >= this.maxConcurrent) {
       getLog().info({ maxConcurrent: this.maxConcurrent, conversationId }, 'queued_at_capacity');
-      const waiting = this.queueMessage(conversationId, handler, turnId, coalesce);
+      const waiting = this.queueMessage(conversationId, handler, turnId, coalesce, afterTurn);
       return { status: 'queued-capacity', turnId: waiting };
     }
 
@@ -148,7 +184,7 @@ export class ConversationLockManager {
     // Store Promise in Map BEFORE awaiting (prevents race conditions)
     const acquiredAt = this.now();
     const controller = new AbortController();
-    const promise = handler(controller.signal, turnId)
+    const promise = withAfterTurn(handler, afterTurn)(controller.signal, turnId)
       .catch(error => {
         getLog().error({ err: error, conversationId }, 'conversation_handler_error');
       })
@@ -208,14 +244,18 @@ export class ConversationLockManager {
     conversationId: string,
     handler: LockHandler,
     turnId: string,
-    coalesce = false
+    coalesce?: string,
+    afterTurn: readonly AfterTurn[] = []
   ): string {
     const queue = this.messageQueues.get(conversationId) ?? [];
     if (!this.messageQueues.has(conversationId)) {
       this.messageQueues.set(conversationId, queue);
     }
-    const joined = coalesce ? queue.find(entry => entry.coalesce === true) : undefined;
+    const joinedAt =
+      coalesce === undefined ? -1 : queue.findIndex(entry => entry.coalesce === coalesce);
+    const joined = queue[joinedAt];
     if (joined !== undefined) {
+      queue[joinedAt] = { ...joined, afterTurn: [...(joined.afterTurn ?? []), ...afterTurn] };
       getLog().debug({ conversationId, queueLength: queue.length }, 'message_coalesced');
       return joined.turnId;
     }
@@ -223,7 +263,8 @@ export class ConversationLockManager {
       handler,
       turnId,
       timestamp: this.now(),
-      ...(coalesce ? { coalesce } : {}),
+      ...(coalesce !== undefined ? { coalesce } : {}),
+      ...(afterTurn.length > 0 ? { afterTurn } : {}),
     });
     getLog().debug({ conversationId, queueLength: queue.length }, 'message_queued');
     return turnId;
@@ -245,7 +286,7 @@ export class ConversationLockManager {
     const waitTime = this.now() - next.timestamp;
     getLog().debug({ conversationId, waitTimeMs: waitTime }, 'queued_message_processing');
 
-    await this.admit(conversationId, next.handler, next.turnId, next.coalesce === true);
+    await this.admit(conversationId, next.handler, next.turnId, next.coalesce, next.afterTurn);
   }
 
   /**

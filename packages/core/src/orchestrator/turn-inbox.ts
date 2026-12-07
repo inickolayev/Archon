@@ -95,13 +95,15 @@ export interface TurnInboxInput {
   turnId: string;
   /** The message that carries the turn's record. */
   recordMessageId: string;
+  /** Only this sender's messages are handed in; another sender's wait for their own turn. */
+  sender: store.Sender;
   now?: () => number;
   /** How often the record is checked for a write when no chunk comes (tests shorten it). */
   activityIntervalMs?: number;
 }
 
 export function openTurnInbox(input: TurnInboxInput): TurnInbox {
-  const { conversationDbId, turnId, recordMessageId } = input;
+  const { conversationDbId, turnId, recordMessageId, sender } = input;
   const now = input.now ?? Date.now;
   // Dirty from the start: something may have been queued while the turn was being set up.
   const signal = { dirty: true };
@@ -125,7 +127,7 @@ export function openTurnInbox(input: TurnInboxInput): TurnInbox {
     const taken: (store.QueuedMessage & { files: AttachedFile[] })[] = [];
     const handed = (): Handed[] => taken.map(m => ({ messageId: m.id, files: m.files }));
     try {
-      for (const message of await store.listQueuedMessages(conversationDbId)) {
+      for (const message of await store.listQueuedMessages(conversationDbId, sender)) {
         if (await store.takeQueued(message.id, 'delivered', turnId)) {
           taken.push({ ...message, files: takeAttachments(message.id) });
         }

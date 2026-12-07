@@ -227,6 +227,7 @@ export function registerMessageRoutes(
       rememberAttachments(queuedRow.id, savedFiles);
       const queued = await dispatchToOrchestrator(conversationId, message, { actor }, undefined, {
         conversationDbId: conv.id,
+        sender: userId ?? null,
       });
       return c.json({ ...queued, messageId: queuedRow.id, delivery: { state: 'queued' as const } });
     }

@@ -71,8 +71,8 @@ export interface RecoveryDeps {
   pushChatBranch(turn: store.RunningTurn): Promise<void>;
   /** Put a turn in the conversation's lock: its continuation (`runContinuedTurn`). */
   continueTurn(turn: store.RunningTurn): Promise<void>;
-  /** Put a drain of the conversation's queued messages in its lock. */
-  drain(conversation: store.ConversationRef): Promise<void>;
+  /** Put a drain of one sender's queued messages in the conversation's lock. */
+  drain(conversation: store.QueuedFrom): Promise<void>;
   /** Say something in the chat, where the history keeps it. */
   notice(conversation: store.ConversationRef, text: string): Promise<void>;
   now?: () => number;
@@ -187,6 +187,8 @@ export interface ContinuedTurnInput {
   /** The cut-off turn's own id: messages handed into the continuation are marked with it. */
   turnId: string;
   recordMessageId: string;
+  /** The sender of the turn's first message: only theirs are handed into the continuation. */
+  sender: store.Sender;
   signal: AbortSignal;
   run: (message: string, extra: QueuedTurnExtra) => Promise<void>;
   now?: () => number;
@@ -194,11 +196,11 @@ export interface ContinuedTurnInput {
 
 /** The continuation itself, inside the conversation's lock. */
 export async function runContinuedTurn(input: ContinuedTurnInput): Promise<'ran' | 'nothing'> {
-  const { conversationDbId, turnId, recordMessageId, signal, run } = input;
+  const { conversationDbId, turnId, recordMessageId, sender, signal, run } = input;
   const now = input.now ?? Date.now;
   if (!(await store.resumeTurnRecord(recordMessageId, turnId, now()))) return 'nothing';
   const turnModel = await readTurnModel(conversationDbId);
-  const inbox = openTurnInbox({ conversationDbId, turnId, recordMessageId, now });
+  const inbox = openTurnInbox({ conversationDbId, turnId, recordMessageId, sender, now });
   getLog().info({ conversationDbId, turnId }, 'turn_continuation.started');
   try {
     await run(TURN_CONTINUE_NOTE, {

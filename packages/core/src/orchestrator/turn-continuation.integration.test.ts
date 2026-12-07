@@ -85,6 +85,7 @@ async function restart(
       turns.push(() =>
         runContinuedTurn({
           conversationDbId: turn.conversationDbId,
+          sender: null,
           turnId: turn.record.id,
           recordMessageId: turn.messageId,
           signal: new AbortController().signal,
@@ -100,6 +101,7 @@ async function restart(
       turns.push(() =>
         runQueuedTurn({
           conversationDbId: conversation.conversationDbId,
+          sender: null,
           turnId: 'turn-drain',
           signal: new AbortController().signal,
           behind: true,

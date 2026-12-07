@@ -122,6 +122,38 @@ describe('message delivery', () => {
   });
 });
 
+describe('queued messages by sender', () => {
+  test('a conversation is found once per sender who has messages waiting', async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    await addMessage('conv-1', 'user', 'A1', store.queuedDeliveryMetadata(), 'ada');
+    await addMessage('conv-1', 'user', 'A2', store.queuedDeliveryMetadata(), 'ada');
+    await addMessage('conv-1', 'user', 'B1', store.queuedDeliveryMetadata(), 'bob');
+    const found = await store.listConversationsWithQueued();
+    expect(found.map(c => `${c.conversationDbId}:${c.sender}`).sort()).toEqual([
+      'conv-1:ada',
+      'conv-1:bob',
+    ]);
+  });
+
+  test("a sender's queue holds only that sender's messages", async () => {
+    await db.query(
+      `INSERT OR IGNORE INTO remote_agent_users (id, display_name) VALUES ('ada', 'Ada'), ('bob', 'Bob')`,
+      []
+    );
+    await addMessage('conv-1', 'user', 'A1', store.queuedDeliveryMetadata(), 'ada');
+    await addMessage('conv-1', 'user', 'B1', store.queuedDeliveryMetadata(), 'bob');
+    await addMessage('conv-1', 'user', 'N1', store.queuedDeliveryMetadata());
+    const contents = async (sender: string | null): Promise<string[]> =>
+      (await store.listQueuedMessages('conv-1', sender)).map(m => m.content);
+    expect(await contents('ada')).toEqual(['A1']);
+    expect(await contents('bob')).toEqual(['B1']);
+    expect(await contents(null)).toEqual(['N1']);
+  });
+});
+
 describe('turn record', () => {
   test('running → answered', async () => {
     const b = await queued('conv-1', 'B');

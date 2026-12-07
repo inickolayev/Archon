@@ -44,6 +44,7 @@ async function turnRanWith(turnId: string): Promise<unknown> {
   let seen: unknown = 'not run';
   await runQueuedTurn({
     conversationDbId: 'conv-1',
+    sender: null,
     turnId,
     signal: new AbortController().signal,
     behind: false,
@@ -87,6 +88,7 @@ describe('a turn runs with the choice the chat had when it started', () => {
     let duringA: unknown;
     await runQueuedTurn({
       conversationDbId: 'conv-1',
+      sender: null,
       turnId: 'turn-a',
       signal: new AbortController().signal,
       behind: false,

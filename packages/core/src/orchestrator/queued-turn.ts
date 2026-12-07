@@ -3,8 +3,10 @@
  *
  * Every message to a chat is saved `queued` and dispatched as a "drain": a lock handler that,
  * when it gets the conversation, takes everything still queued and answers it as one turn.
- * The lock manager keeps at most one drain waiting per conversation (`coalesce`), so the
- * messages a running turn did not take become one next turn, never a turn each. A drain
+ * The lock manager keeps at most one drain waiting per conversation and sender (`coalesce`),
+ * so the messages a running turn did not take become one next turn, never a turn each. A
+ * turn answers one sender's messages, in that sender's name: another sender's wait for their
+ * own drain, which the lock runs after this one. A drain
  * that finds nothing left — the running turn took it all, or it was taken back — does
  * nothing.
  *
@@ -50,18 +52,26 @@ export interface QueuedTurnInput {
    * message that started it, marked `delivered`, unless several were waiting.
    */
   behind: boolean;
+  /** Whose messages the turn answers: the actor the caller runs it as. */
+  sender: store.Sender;
   /** Runs the turn — `handleMessage` with these extra context fields. */
   run: (message: string, extra: QueuedTurnExtra) => Promise<void>;
   now?: () => number;
 }
 
-/** Take every queued message of the conversation for this turn, oldest first. */
+/** The lock's coalescing key of a drain: drains of one sender join, of two never do. */
+export function drainLockKey(sender: store.Sender): string {
+  return `drain:${JSON.stringify(sender)}`;
+}
+
+/** Take every queued message of the sender in the conversation for this turn, oldest first. */
 async function takeForTurn(
   conversationDbId: string,
   turnId: string,
-  behind: boolean
+  behind: boolean,
+  sender: store.Sender
 ): Promise<store.QueuedMessage[]> {
-  const waiting = await store.listQueuedMessages(conversationDbId);
+  const waiting = await store.listQueuedMessages(conversationDbId, sender);
   const state = behind || waiting.length > 1 ? 'merged' : 'delivered';
   const taken: store.QueuedMessage[] = [];
   for (const message of waiting) {
@@ -72,9 +82,9 @@ async function takeForTurn(
 
 /** Run one turn from the queue. `nothing` when the queue was empty by then. */
 export async function runQueuedTurn(input: QueuedTurnInput): Promise<'ran' | 'nothing'> {
-  const { conversationDbId, turnId, signal, behind, run } = input;
+  const { conversationDbId, turnId, signal, behind, sender, run } = input;
   const now = input.now ?? Date.now;
-  const taken = await takeForTurn(conversationDbId, turnId, behind);
+  const taken = await takeForTurn(conversationDbId, turnId, behind, sender);
   const first = taken[0];
   if (first === undefined) {
     getLog().debug({ conversationDbId, turnId }, 'queued_turn.nothing_waiting');
@@ -83,7 +93,13 @@ export async function runQueuedTurn(input: QueuedTurnInput): Promise<'ran' | 'no
   await store.startTurnRecord(first.id, turnId, now());
   const files = taken.flatMap(m => takeAttachments(m.id));
   const turnModel = await readTurnModel(conversationDbId);
-  const inbox = openTurnInbox({ conversationDbId, turnId, recordMessageId: first.id, now });
+  const inbox = openTurnInbox({
+    conversationDbId,
+    turnId,
+    recordMessageId: first.id,
+    sender,
+    now,
+  });
   getLog().info({ conversationDbId, turnId, messages: taken.length }, 'queued_turn.started');
   try {
     await run(messagesForNewTurn(taken), {
