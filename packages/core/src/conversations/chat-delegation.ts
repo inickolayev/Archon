@@ -85,9 +85,10 @@ export const CHAT_TOOL_SPECS = {
     description:
       'Send a message to a conversation and wait up to waitSeconds for the assistant to ' +
       'finish its turn. Returns the new assistant messages, or {status:"running"} when the ' +
-      'wait ends first; then read the answer later with get_messages. Either way the answer ' +
-      "carries the message's id and delivery. From a chat the default is not to wait: the " +
-      "child's finished turn arrives as a notification.",
+      'wait ends first; then read the answer later with get_messages. With waitSeconds 0 it ' +
+      'returns {status:"sent"} at once, without looking at the turn. Every answer carries ' +
+      "the message's id and delivery. From a chat the default is not to wait: the child's " +
+      'finished turn arrives as a notification.',
     input: {
       conversationId,
       message: z.string().min(1),

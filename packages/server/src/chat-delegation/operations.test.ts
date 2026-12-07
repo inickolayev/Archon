@@ -264,7 +264,7 @@ describe('send', () => {
       { conversationId: 'web-developer', message: 'сделай шаг 2', waitSeconds: 0 },
       coordinator
     );
-    expect(sent).toMatchObject({ status: 'running', delivery: { state: 'queued' } });
+    expect(sent).toMatchObject({ status: 'sent', delivery: { state: 'queued' } });
     const [message] = await listMessages('conv-developer');
     const metadata: unknown =
       typeof message?.metadata === 'string' ? JSON.parse(message.metadata) : message?.metadata;

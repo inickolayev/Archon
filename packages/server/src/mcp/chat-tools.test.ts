@@ -77,6 +77,31 @@ describe('send_message', () => {
     });
   });
 
+  // ChessWin (chesswin-factory#47, review): no wait is a receipt, never `done` with no reply.
+  test('waitSeconds 0: the receipt comes back as sent, the turn is not looked at', async () => {
+    const idle = (method: string, path: string): ApiResult => {
+      if (path === '/api/dashboard/conversations') {
+        // The turn has not started yet: a poll would read the chat as free.
+        return ok({ activeConversations: [], queuedConversations: [] });
+      }
+      return method === 'POST'
+        ? ok({ accepted: true, messageId: 'msg-c', delivery: { state: 'queued' } })
+        : ok([]);
+    };
+    const { client, calls } = await connect(idle);
+    const result = await client.callTool({
+      name: 'send_message',
+      arguments: { conversationId: 'web-1', message: 'go', waitSeconds: 0 },
+    });
+    expect(bodyOf(result)).toEqual({
+      status: 'sent',
+      conversationId: 'web-1',
+      messageId: 'msg-c',
+      delivery: { state: 'queued' },
+    });
+    expect(calls.some(c => c.path === '/api/dashboard/conversations')).toBe(false);
+  });
+
   test.each([[{ tier: 'huge' }], [{ effort: 'ultra' }]])(
     'Неизвестный уровень / Скрытая ступень: %p is refused before anything is sent',
     async choice => {

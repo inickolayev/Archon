@@ -119,7 +119,11 @@ function conversationToolHandlers(
     // ChessWin (chesswin-factory#46): the message's id, where it is, and the turn, if known.
     const receipt = pick(sent.data, ['messageId', 'delivery', 'turnId']);
 
-    const deadline = now() + (waitSeconds ?? CHAT_SEND_DEFAULT_WAIT_SECONDS.mcp) * 1000;
+    const wait = waitSeconds ?? CHAT_SEND_DEFAULT_WAIT_SECONDS.mcp;
+    // ChessWin (chesswin-factory#47): no wait is a receipt. The turn may not have started
+    // yet, so a look now would read the chat as free and report `done` with no reply.
+    if (wait <= 0) return jsonResult({ status: 'sent', conversationId, ...receipt });
+    const deadline = now() + wait * 1000;
     for (;;) {
       const running = await isTurnRunning(call, conversationId);
       if (running === false) break;
