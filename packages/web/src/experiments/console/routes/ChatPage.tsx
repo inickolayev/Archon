@@ -13,6 +13,7 @@ import { followTail } from '../lib/follow-tail';
 import { useEntity, invalidate } from '../store/cache';
 import { K } from '../store/keys';
 import * as skill from '../skills';
+import { chatBranchRefusal, createChatOnBranch } from '../skills/chat-branch';
 import { ensureUtc } from '../lib/format';
 import type { Project } from '../primitives/project';
 import type { Message } from '../primitives/message';
@@ -450,6 +451,16 @@ export function ChatPage(): ReactElement {
             }}
             onNewChat={() => {
               navigate(chatPath(NEW_CHAT_SEGMENT));
+            }}
+            // ChessWin: a chat on its own branch is created at once (chesswin-factory#45).
+            onNewChatOnBranch={async request => {
+              if (projectId === undefined) return;
+              const conv = await createChatOnBranch(projectId, request).catch((e: unknown) => {
+                throw new Error(chatBranchRefusal(e));
+              });
+              invalidate(K.conversations(projectId));
+              invalidate(K.messages(conv.conversationId));
+              navigate(chatPath(conv.conversationId));
             }}
           />
         </div>

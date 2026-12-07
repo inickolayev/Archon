@@ -105,15 +105,25 @@ export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatTo
     'create_conversation',
     {
       description:
-        'Create an empty conversation, optionally bound to a project. Use send_message to talk in it.',
+        'Create an empty conversation, optionally bound to a project. Use send_message to talk in it. ' +
+        // ChessWin: the chat's working branch (chesswin-factory#45).
+        'With branch (needs codebaseId), the chat works in its own worktree on that branch: ' +
+        'an existing one continues from its head in origin, a new one is cut from fromBranch ' +
+        "or the project's base. The answer names the branch, the worktree and the head.",
       inputSchema: {
         codebaseId: z.string().optional(),
         title: z.string().min(1).optional(),
+        branch: z.string().min(1).optional(),
+        fromBranch: z.string().min(1).optional(),
       },
     },
-    async ({ codebaseId, title }) => {
+    async ({ codebaseId, title, branch, fromBranch }) => {
       const created = await call('POST', '/api/conversations', {
-        body: codebaseId === undefined ? {} : { codebaseId },
+        body: {
+          ...(codebaseId === undefined ? {} : { codebaseId }),
+          ...(branch === undefined ? {} : { branch }),
+          ...(fromBranch === undefined ? {} : { fromBranch }),
+        },
       });
       if (!created.ok) return apiFailure(created);
       const conversationId = asRecord(created.data).conversationId;
@@ -127,7 +137,9 @@ export function registerChatTools(server: McpServer, call: ApiCall, deps: ChatTo
         );
         if (!renamed.ok) return apiFailure(renamed);
       }
-      return jsonResult(pick(created.data, ['conversationId', 'id']));
+      return jsonResult(
+        pick(created.data, ['conversationId', 'id', 'branch', 'workingPath', 'head'])
+      );
     }
   );
 
