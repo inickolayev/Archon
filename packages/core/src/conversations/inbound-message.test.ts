@@ -13,11 +13,16 @@ mock.module('../db/conversations', () => ({
 const mockAddMessage = mock(async (..._args: unknown[]) => ({ id: 'msg-1' }));
 mock.module('../db/messages', () => ({ addMessage: mockAddMessage }));
 
+// ChessWin (chesswin-factory#47): a person's message lets in what the wake brake held.
+const mockReleaseHeld = mock(async (..._args: unknown[]) => 0);
+mock.module('./chat-wakes', () => ({ releaseHeldMessages: mockReleaseHeld }));
+
 const { persistInboundMessage, persistInboundMessageRow } = await import('./inbound-message');
 
 describe('persistInboundMessage', () => {
   beforeEach(() => {
     mockAddMessage.mockClear();
+    mockReleaseHeld.mockClear();
     mockGetOrAdoptConversation.mockClear();
     mockGetOrAdoptConversation.mockImplementation(async () => ({ id: 'conv-db-1' }));
     mockAddMessage.mockImplementation(async () => ({ id: 'msg-1' }));
@@ -51,6 +56,8 @@ describe('persistInboundMessage', () => {
       'user-1',
       { sentAtMs: Date.parse('2026-09-20T13:35:00.000Z') }
     );
+    // ChessWin (chesswin-factory#47): the person wrote, so notices the brake held are let in.
+    expect(mockReleaseHeld).toHaveBeenCalledWith('conv-db-1');
   });
 
   test('without a reported send time the row is stamped as it is written', async () => {

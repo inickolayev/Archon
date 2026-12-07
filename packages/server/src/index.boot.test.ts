@@ -312,6 +312,7 @@ mock.module('./routes/openapi-defaults', () => ({ validationErrorHook: (): void 
 const mockWarmPackDiscovery = mock(async (): Promise<void> => undefined);
 const mockRegisterApiRoutes = mock<typeof import('./routes/api').registerApiRoutes>(() => ({
   warmPackDiscovery: mockWarmPackDiscovery,
+  chatDelegation: { operations: {} as never },
 }));
 mock.module('./routes/api', () => ({ registerApiRoutes: mockRegisterApiRoutes }));
 // ChessWin (chesswin-factory#46): the start's chat recovery reads the database.

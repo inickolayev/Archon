@@ -23,7 +23,7 @@ export type ApiCall = (
 
 /** The slice of the Hono app the client needs; `app.request` runs a request in-process. */
 export interface InProcessApp {
-  request: (input: string, init?: RequestInit) => Response | Promise<Response>;
+  request: (input: string | Request, init?: RequestInit) => Response | Promise<Response>;
 }
 
 /**

@@ -7,6 +7,8 @@ import {
   type HandleMessageContext,
   type IPlatformAdapter,
 } from '@archon/core';
+import type { ChatOperations } from '@archon/core/conversations/chat-delegation';
+import type { ChildTurnOutcome } from '@archon/core/conversations/child-turn-notice';
 import * as conversationDb from '@archon/core/db/conversations';
 import {
   drainLockKey,
@@ -17,6 +19,7 @@ import {
 } from '@archon/core/utils/chat-turns';
 import { MirrorBuffer, withOutboundMirror } from '../adapters/mirror';
 import type { WebAdapter } from '../adapters/web';
+import { notifyParentOfTurn, type ChildTurnEnd } from '../chat-delegation/notify-parent';
 import { getLog } from './api-route-kit';
 
 /**
@@ -67,12 +70,28 @@ export interface QueuedDispatch {
   continuation?: { recordMessageId: string; turnId: string };
 }
 
+/**
+ * ChessWin (chesswin-factory#47): chats that drive chats. A turn gets the operations its chat
+ * tools run on, and when a turn is over its parent chat, if it has one, is told
+ * (`chat-delegation/notify-parent.ts`). `notify` is replaced only in tests.
+ */
+export interface ChatDelegationHost {
+  operations: ChatOperations;
+  notify?: (end: ChildTurnEnd) => Promise<unknown>;
+}
+
+function turnOutcome(failed: boolean, signal: AbortSignal): ChildTurnOutcome {
+  if (failed) return 'failed';
+  return signal.aborted ? 'stopped' : 'answered';
+}
+
 // Shared lock/dispatch/error handling for message and workflow endpoints
 
 export function createOrchestratorDispatch(
   webAdapter: WebAdapter,
   lockManager: ConversationLockManager,
-  getTelegramAdapter?: TelegramAdapterSource
+  getTelegramAdapter?: TelegramAdapterSource,
+  delegation?: ChatDelegationHost
 ) {
   /** Remove the uploads after the turn: the agent reads them while it runs. */
   async function removeUploads(
@@ -89,7 +108,14 @@ export function createOrchestratorDispatch(
     }
   }
 
-  return async function dispatchToOrchestrator(
+  const tellParent =
+    delegation === undefined
+      ? undefined
+      : (delegation.notify ??
+        ((end: ChildTurnEnd) => notifyParentOfTurn(end, dispatchToOrchestrator)));
+  return dispatchToOrchestrator;
+
+  async function dispatchToOrchestrator(
     conversationId: string,
     message: string,
     extraContext: Omit<HandleMessageContext, 'isolationHints'>,
@@ -112,6 +138,9 @@ export function createOrchestratorDispatch(
         // Emit lock:true at handler start so the UI knows processing has begun, and which
         // turn a Stop names. Fire-and-forget: with no SSE stream connected yet, it is buffered.
         webAdapter.emitLockEvent(conversationId, true, turnId);
+        // ChessWin (#47): whether a turn ran — a drain that found nothing ran none — and how.
+        let ran = true;
+        let failed = false;
         try {
           const deliverTo =
             telegramMirror === null
@@ -122,12 +151,13 @@ export function createOrchestratorDispatch(
           const context = {
             isolationHints: { workflowType: 'thread' as const, workflowId: conversationId },
             ...extraContext,
+            ...(delegation !== undefined ? { chatOperations: delegation.operations } : {}),
             abortSignal: signal,
           };
           if (queue === undefined) {
             await handleMessage(deliverTo, conversationId, message, context);
           } else if (queue.continuation !== undefined) {
-            await runContinuedTurn({
+            const continued = await runContinuedTurn({
               conversationDbId: queue.conversationDbId,
               turnId: queue.continuation.turnId,
               recordMessageId: queue.continuation.recordMessageId,
@@ -141,8 +171,9 @@ export function createOrchestratorDispatch(
                   userMessagePersisted: true,
                 }),
             });
+            ran = continued === 'ran';
           } else {
-            await runQueuedTurn({
+            const drained = await runQueuedTurn({
               conversationDbId: queue.conversationDbId,
               turnId,
               signal,
@@ -155,8 +186,10 @@ export function createOrchestratorDispatch(
                   userMessagePersisted: true,
                 }),
             });
+            ran = drained === 'ran';
           }
         } catch (error) {
+          failed = true;
           getLog().error({ err: error, conversationId }, 'handle_message_failed');
           try {
             await webAdapter.emitSSE(
@@ -188,6 +221,25 @@ export function createOrchestratorDispatch(
             }
           }
           await webAdapter.emitLockEvent(conversationId, false);
+          // ChessWin (#47): after the answer is saved (the lock release persists it), the
+          // parent chat hears the turn is over. Never throws; the parent's dispatch only
+          // asks its own lock, so this turn's release is not held up.
+          if (tellParent !== undefined && ran) {
+            try {
+              await tellParent({
+                conversationId,
+                turnId,
+                outcome: turnOutcome(failed, signal),
+                actor: extraContext.actor,
+              });
+            } catch (notifyError) {
+              // The child's turn is over and answered: telling its parent never undoes that.
+              getLog().error(
+                { err: notifyError, conversationId },
+                'chat_delegation.notify_parent_failed'
+              );
+            }
+          }
         }
       },
       {
@@ -215,7 +267,7 @@ export function createOrchestratorDispatch(
     }
 
     return { accepted: true, status: result.status, turnId: result.turnId };
-  };
+  }
 }
 
 export type OrchestratorDispatch = ReturnType<typeof createOrchestratorDispatch>;

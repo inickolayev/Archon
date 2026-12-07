@@ -65,7 +65,7 @@ import {
 import type { WorkflowDefinition } from '@archon/workflows/schemas/workflow';
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import { toBranchName } from '@archon/git';
-import type { IAgentProvider, ProviderCapabilities } from '@archon/providers/types';
+import type { IAgentProvider, NativeTool, ProviderCapabilities } from '@archon/providers/types';
 import type * as Git from '@archon/git';
 import type * as ConfigLoader from '../config/config-loader';
 import type * as CommandHandler from '../handlers/command-handler';
@@ -572,6 +572,13 @@ export const mockFinishChatBranchTurn = mock(async (): Promise<void> => undefine
 mock.module('../conversations/chat-branch-turn', () => ({
   ensureChatBranch: mockEnsureChatBranch,
   finishChatBranchTurn: mockFinishChatBranchTurn,
+}));
+
+// ChessWin (chesswin-factory#47): a turn's chat tools read the chat's depth from the database;
+// here the turn gets whatever the test says.
+export const mockChatDelegationTools = mock(async (_turn: unknown): Promise<NativeTool[]> => []);
+mock.module('../conversations/chat-delegation-turn', () => ({
+  chatDelegationTools: mockChatDelegationTools,
 }));
 
 mock.module('../orchestrator/prompt-builder', () => ({

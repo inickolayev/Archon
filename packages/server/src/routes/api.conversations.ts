@@ -219,6 +219,8 @@ export function registerConversationRoutes(
         codebaseId,
         excludeEmpty: true,
         userId,
+        // ChessWin (chesswin-factory#47).
+        parentConversationId: c.req.query('parentId') ?? undefined,
       });
       return c.json(conversations.map(toApiConversation));
     } catch (error) {

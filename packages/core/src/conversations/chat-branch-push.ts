@@ -19,6 +19,7 @@ import * as codebaseDb from '../db/codebases';
 import * as isolationEnvDb from '../db/isolation-environments';
 import type { Conversation, IPlatformAdapter } from '../types';
 import { isChatBranchEnv } from './chat-branch';
+import type { ChildBranchHead } from './child-turn-notice';
 import {
   CHAT_REMOTE,
   countOwnCommits,
@@ -294,6 +295,29 @@ async function readOrigin(
   }
   const sha = listed.stdout.split(/\s+/)[0] ?? '';
   return { kind: 'read', sha: sha.length > 0 ? sha : null };
+}
+
+/**
+ * ChessWin (chesswin-factory#47): where a chat's working branch stands in origin, read by the
+ * engine from its own record of the branch (the isolation env) and from origin itself, for
+ * the notice its parent gets. Null for a chat without a working branch. Never throws.
+ */
+export async function readChatBranchHead(
+  conversation: Pick<Conversation, 'isolation_env_id'>
+): Promise<ChildBranchHead | null> {
+  if (conversation.isolation_env_id === null) return null;
+  const env = await isolationEnvDb.getById(conversation.isolation_env_id).catch(() => null);
+  if (env === null || env.status !== 'active' || !isChatBranchEnv(env)) return null;
+  const branch = env.branch_name;
+  try {
+    const origin = await readOrigin(env.working_path, branch);
+    if (origin.kind === 'failed') return { branch, state: 'unknown', reason: origin.reason };
+    return origin.sha === null
+      ? { branch, state: 'absent' }
+      : { branch, state: 'pushed', sha: origin.sha };
+  } catch (error) {
+    return { branch, state: 'unknown', reason: `origin не прочитан (${errorText(error)})` };
+  }
 }
 
 /**

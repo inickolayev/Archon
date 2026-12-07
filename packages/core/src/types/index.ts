@@ -98,6 +98,11 @@ export interface HandleMessageContext {
    * Messages sent while it runs are handed into it through this context's inbox.
    */
   readonly chatTurn?: import('../orchestrator/queued-turn').ChatTurnContext;
+  /**
+   * ChessWin (chesswin-factory#47): what the server does when the agent drives another chat.
+   * Set by the server's dispatch; without it the turn has no chat tools.
+   */
+  readonly chatOperations?: import('../conversations/chat-delegation').ChatOperations;
 }
 
 export type WorkflowRequest =

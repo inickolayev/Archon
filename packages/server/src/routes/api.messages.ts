@@ -35,6 +35,8 @@ import {
   openApiRouteRegistrar,
 } from './api-route-kit';
 import { toApiMessage } from './api-serializers';
+import { asSentByChat, sentByChatMetadata } from '../chat-delegation/sent-by-chat';
+import { releaseHeldMessages } from '@archon/core/conversations/chat-wakes';
 import {
   cancelConversationBodySchema,
   cancelConversationResponseSchema,
@@ -201,7 +203,8 @@ export function registerMessageRoutes(
             ...(userId === undefined ? {} : { userId }),
           })
         : null;
-    const message = dictated?.text ?? body.message;
+    // ChessWin (chesswin-factory#47): what another chat sent is wrapped as data from it.
+    const message = await asSentByChat(c.req.raw, dictated?.text ?? body.message);
 
     // Persist user message and pass DB ID to adapter for assistant message persistence
     let queuedRow: messageDb.MessageRow | undefined;
@@ -490,10 +493,16 @@ async function persistUserMessage(
     savedFiles.length > 0
       ? { files: savedFiles.map(f => ({ name: f.name, mimeType: f.mimeType, size: f.size })) }
       : undefined;
+  // ChessWin (chesswin-factory#47): a message another chat sent says so.
+  const source = sentByChatMetadata(c.req.raw);
+  const extra = source === undefined ? files : { ...files, ...source };
   // ChessWin (chesswin-factory#46): saved queued, for the turn that takes it.
-  const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(files) : files;
+  const meta = goesThroughQueue(message) ? queuedDeliveryMetadata(extra) : extra;
   try {
-    return await messageDb.addMessage(conv.id, 'user', message, meta, userId);
+    const row = await messageDb.addMessage(conv.id, 'user', message, meta, userId);
+    // ChessWin (chesswin-factory#47): a person wrote — what the brake held is let in.
+    if (source === undefined) await releaseHeldMessages(conv.id);
+    return row;
   } catch (e: unknown) {
     getLog().error({ err: e, conversationId: conv.id }, 'message_persistence_failed');
     for (const file of savedFiles) {

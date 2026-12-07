@@ -1,27 +1,17 @@
 /**
  * ChessWin (chesswin-factory#46): a chat's turn and queue over MCP — thin wrappers over REST,
  * like the other tools: whether the chat is answering and how much waits, stopping its turn,
- * taking a queued message back. `send_message`'s model fields live with it in `chat-tools.ts`.
+ * taking a queued message back. `send_message`'s model fields live with it.
+ *
+ * ChessWin (chesswin-factory#47): names, schemas and descriptions come from the registry in
+ * core (`@archon/core/conversations/chat-delegation`), which a chat's agent is given too.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { z } from 'zod';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import type { ChatToolInput } from '@archon/core/conversations/chat-delegation';
 import type { ApiCall } from './api-client';
+import { registerFromRegistry } from './chat-tools';
 import { asRecord, respond } from './tool-kit';
-
-/** The lists the REST schema accepts; a value outside them is refused before any call. */
-export const MCP_TURN_TIERS = ['small', 'medium', 'large'] as const;
-export const MCP_TURN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-
-export const turnModelInput = {
-  tier: z
-    .enum(MCP_TURN_TIERS)
-    .optional()
-    .describe('Model tier for this chat from now on: small, medium or large'),
-  effort: z
-    .enum(MCP_TURN_EFFORTS)
-    .optional()
-    .describe('Reasoning effort for this chat from now on: low, medium, high, xhigh or max'),
-};
 
 /** A message's delivery and an answer's model, from the stored metadata. */
 export function turnFieldsOf(row: unknown): Record<string, unknown> {
@@ -46,55 +36,41 @@ function conversationPath(conversationId: string): string {
   return `/api/conversations/${encodeURIComponent(conversationId)}`;
 }
 
-export function registerChatTurnTools(server: McpServer, call: ApiCall): void {
-  server.registerTool(
-    'get_conversation_state',
-    {
-      description:
-        'Whether a conversation is answering now (and which turn), and how many messages wait ' +
-        'for it. A message sent while it answers reaches the running turn at its next step.',
-      inputSchema: { conversationId: z.string().min(1) },
-    },
-    async ({ conversationId }) =>
-      respond(await call('GET', `${conversationPath(conversationId)}/turn`), data => data)
-  );
+export interface ChatTurnToolHandlers {
+  get_conversation_state(input: ChatToolInput<'get_conversation_state'>): Promise<CallToolResult>;
+  stop_turn(input: ChatToolInput<'stop_turn'>): Promise<CallToolResult>;
+  unqueue_message(input: ChatToolInput<'unqueue_message'>): Promise<CallToolResult>;
+}
 
-  server.registerTool(
-    'stop_turn',
-    {
-      description:
-        'Stop a conversation’s turn: the running one, or only the turn `turnId` names. ' +
-        'Messages still waiting are answered by the next turn.',
-      inputSchema: {
-        conversationId: z.string().min(1),
-        turnId: z.string().min(1).optional().describe('Stop only this turn'),
-      },
-    },
-    async ({ conversationId, turnId }) => {
+export function chatTurnToolHandlers(call: ApiCall): ChatTurnToolHandlers {
+  return {
+    get_conversation_state: async ({ conversationId }) =>
+      respond(await call('GET', `${conversationPath(conversationId)}/turn`), data => data),
+
+    stop_turn: async ({ conversationId, turnId }) => {
       const path = conversationPath(conversationId);
       const result =
         turnId === undefined
           ? await call('POST', `${path}/stop`)
           : await call('POST', `${path}/cancel`, { body: { turnId } });
       return respond(result, data => data);
-    }
-  );
-
-  server.registerTool(
-    'unqueue_message',
-    {
-      description:
-        'Take back a message the agent has not taken yet (delivery `queued`). Refused once the ' +
-        'agent has it — then only stop_turn helps.',
-      inputSchema: { conversationId: z.string().min(1), messageId: z.string().min(1) },
     },
-    async ({ conversationId, messageId }) =>
+
+    unqueue_message: async ({ conversationId, messageId }) =>
       respond(
         await call(
           'DELETE',
           `${conversationPath(conversationId)}/messages/${encodeURIComponent(messageId)}/delivery`
         ),
         data => data
-      )
-  );
+      ),
+  };
+}
+
+export function registerChatTurnTools(server: McpServer, call: ApiCall): void {
+  registerFromRegistry(server, chatTurnToolHandlers(call), [
+    'get_conversation_state',
+    'stop_turn',
+    'unqueue_message',
+  ]);
 }

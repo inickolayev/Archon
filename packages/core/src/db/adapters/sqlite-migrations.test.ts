@@ -372,6 +372,8 @@ describe('migrateColumns on an existing database', () => {
 
       const conversationCols = raw_pragma(dbPath, 'remote_agent_conversations');
       expect(conversationCols).toContain('user_id');
+      // ChessWin (chesswin-factory#47): the chat that created this one.
+      expect(conversationCols).toContain('parent_conversation_id');
 
       const workflowRunCols = raw_pragma(dbPath, 'remote_agent_workflow_runs');
       expect(workflowRunCols).toContain('user_id');

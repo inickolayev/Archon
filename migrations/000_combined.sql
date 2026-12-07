@@ -330,6 +330,10 @@ ALTER TABLE remote_agent_conversations
 -- ChessWin (chesswin-factory#46): the chat's model tier and effort, until changed.
 ALTER TABLE remote_agent_conversations
   ADD COLUMN IF NOT EXISTS turn_model JSONB;
+-- ChessWin (chesswin-factory#47): the chat that created this one, when a chat did.
+ALTER TABLE remote_agent_conversations
+  ADD COLUMN IF NOT EXISTS parent_conversation_id UUID
+    REFERENCES remote_agent_conversations(id) ON DELETE SET NULL;
 ALTER TABLE remote_agent_messages
   ADD COLUMN IF NOT EXISTS user_id UUID
     REFERENCES remote_agent_users(id) ON DELETE SET NULL;

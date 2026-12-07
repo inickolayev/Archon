@@ -1357,6 +1357,7 @@ export interface paths {
           platform?: string;
           codebaseId?: string;
           mine?: 'true' | 'false';
+          parentId?: string;
         };
         header?: never;
         path?: never;
@@ -7623,6 +7624,7 @@ export interface components {
       created_at: string;
       /** Format: date-time */
       updated_at: string;
+      parent_conversation_id?: string | null;
     };
     CreateConversationResponse: {
       conversationId: string;

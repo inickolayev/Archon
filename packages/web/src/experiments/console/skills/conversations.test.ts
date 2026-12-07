@@ -46,6 +46,9 @@ test('creates and lists project chats with generated inputs and platform ids', a
       lastActivityAt: null,
       userId: null,
       codebaseId: 'p/1',
+      // ChessWin (chesswin-factory#47): who is whose parent.
+      dbId: 'db-1',
+      parentId: null,
     },
   ]);
   expect(calls).toEqual(['/api/conversations', '/api/conversations?codebaseId=p%2F1&mine=true']);
