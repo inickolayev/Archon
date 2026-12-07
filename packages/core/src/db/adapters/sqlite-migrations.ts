@@ -235,6 +235,10 @@ function addConversationColumns(db: Database): void {
       'ALTER TABLE remote_agent_conversations ADD COLUMN user_id TEXT REFERENCES remote_agent_users(id) ON DELETE SET NULL'
     );
   }
+  // ChessWin (chesswin-factory#46): the chat's model tier and effort.
+  if (!colNames.has('turn_model')) {
+    db.run('ALTER TABLE remote_agent_conversations ADD COLUMN turn_model TEXT');
+  }
   // Indexes must be created here, not in createSchema(): these columns don't
   // exist on older databases until the ALTER TABLE statements above run, and
   // CREATE INDEX on a missing column aborts the entire createSchema()

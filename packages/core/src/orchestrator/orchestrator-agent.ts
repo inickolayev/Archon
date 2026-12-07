@@ -59,6 +59,8 @@ import {
   reportChatTurn,
 } from './chat-turn';
 import { prepareChatTurnRequest, type ChatTurnRequest } from './chat-request';
+import { withTurnModelCaption } from './turn-model';
+import { handleModelCommand } from '../handlers/commands/model';
 import {
   buildFullPrompt,
   discoverAllWorkflows,
@@ -276,7 +278,7 @@ export async function handleMessage(
     // Reuse the config already loaded during workflow discovery (avoids a second disk read).
     // Fall back to loadConfig only when no codebase is scoped (discoveredConfig is undefined).
     const config = discoveredConfig ?? (await loadConfig());
-    const { providerKey, requestOptions, caps } = await prepareChatTurnRequest({
+    const { providerKey, requestOptions, caps, turnModel } = await prepareChatTurnRequest({
       platform,
       conversationId,
       conversation,
@@ -288,6 +290,9 @@ export async function handleMessage(
       config,
       cwd,
       abortSignal: context.abortSignal,
+      ...(context.chatTurn?.turnModel !== undefined
+        ? { turnModel: context.chatTurn.turnModel }
+        : {}),
     });
     // The threads that reach the running agent from outside this function.
     // Every provider forwards the signal to its SDK, which is what actually
@@ -320,7 +325,9 @@ export async function handleMessage(
 
     const turn = await runChatTurn(
       {
-        platform,
+        // ChessWin (chesswin-factory#46): a chat turn's answer says what it ran with.
+        platform:
+          context.chatTurn !== undefined ? withTurnModelCaption(platform, turnModel) : platform,
         conversationId,
         aiClient,
         fullPrompt,
@@ -631,10 +638,20 @@ async function handleDeterministicCommand(
     'worktree',
     // ChessWin: the chat's working branch (chesswin-factory#45).
     'branch',
+    // ChessWin: the chat's model tier and effort (chesswin-factory#46).
+    'model',
   ];
 
   if (!deterministicCommands.includes(command)) return false;
   getLog().debug({ command, conversationId }, 'deterministic_command');
+  if (command === 'model') {
+    await platform.sendMessage(
+      conversationId,
+      await handleModelCommand(conversation.id, parsed.args)
+    );
+    return true;
+  }
+
   if (command === 'register-project') {
     const result = await handleRegisterProject(message);
     await platform.sendMessage(conversationId, result);

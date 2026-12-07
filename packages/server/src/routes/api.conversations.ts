@@ -14,6 +14,7 @@ import * as messageDb from '@archon/core/db/messages';
 import {
   goesThroughQueue,
   queuedDeliveryMetadata,
+  rememberTurnModel,
   readDelivery,
 } from '@archon/core/utils/chat-turns';
 import { resolveOutboundImage } from '@archon/core/messaging/image-access';
@@ -243,7 +244,7 @@ export function registerConversationRoutes(
   // Accepts optional `message` field for atomic create+send (avoids ghost "Untitled" entries)
   registerOpenApiRoute(createConversationRoute, async c => {
     try {
-      const { codebaseId, message, branch, fromBranch } = getValidatedBody(
+      const { codebaseId, message, branch, fromBranch, tier, effort } = getValidatedBody(
         c,
         createConversationBodySchema
       );
@@ -283,6 +284,13 @@ export function registerConversationRoutes(
       webAdapter.setConversationDbId(conversation.platform_conversation_id, conversation.id);
       const onBranch = await bindNewChatBranch(conversation, branchFields);
       if (!onBranch.ok) return apiError(c, onBranch.status, onBranch.reason);
+      // ChessWin (chesswin-factory#46): the first message's tier and effort are the chat's.
+      if (tier !== undefined || effort !== undefined) {
+        await rememberTurnModel(conversation.id, {
+          ...(tier !== undefined ? { tier } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+        });
+      }
 
       // If message provided, dispatch it atomically (avoids ghost "Untitled" conversations)
       if (message) {

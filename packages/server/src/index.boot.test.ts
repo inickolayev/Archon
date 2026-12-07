@@ -316,6 +316,11 @@ const mockRegisterApiRoutes = mock<typeof import('./routes/api').registerApiRout
 mock.module('./routes/api', () => ({ registerApiRoutes: mockRegisterApiRoutes }));
 // ChessWin (chesswin-factory#46): the start's chat recovery reads the database.
 mock.module('./chat-turn-recovery', () => ({
+  CHAT_TURN_NOTICE_CATEGORY: 'chat_turn_restart',
+  chatTurnRecoveryDeps: (): never => {
+    throw new Error('chat recovery is not part of boot tests');
+  },
+  recoverChatTurnsAtStart: async (): Promise<void> => undefined,
   startChatTurnRecovery: async (): Promise<void> => undefined,
 }));
 mock.module('./routes/webhooks', () => ({

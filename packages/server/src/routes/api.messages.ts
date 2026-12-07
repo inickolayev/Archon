@@ -14,6 +14,9 @@ import {
   queuedDeliveryMetadata,
   readDelivery,
   rememberAttachments,
+  rememberTurnModel,
+  TURN_MODEL_ALLOWED,
+  type TurnModelChoice,
 } from '@archon/core/utils/chat-turns';
 import type { WebAdapter } from '../adapters/web';
 import { checkedSSEWriter } from '../adapters/web/sse-writer';
@@ -212,6 +215,8 @@ export function registerMessageRoutes(
       );
       if (persisted instanceof Response) return persisted;
       webAdapter.setConversationDbId(conversationId, conv.id);
+      // ChessWin (chesswin-factory#46): the choice is the chat's, from the next turn that starts.
+      if (body.turnModel !== undefined) await rememberTurnModel(conv.id, body.turnModel);
       if (readDelivery(persisted.metadata)?.state === 'queued') queuedRow = persisted;
     }
 
@@ -362,6 +367,27 @@ export function registerMessageRoutes(
 interface MessageBody {
   message: string;
   savedFiles: AttachedFile[];
+  /** ChessWin (chesswin-factory#46): the chat's model tier and effort from now on. */
+  turnModel?: TurnModelChoice;
+}
+
+/** A refused body: a tier or effort outside the lists is named as such, with what is allowed. */
+function refuseMessageBody(
+  c: Context,
+  issues: readonly { path: readonly PropertyKey[] }[]
+): Response {
+  const field = issues[0]?.path[0];
+  return field === 'tier' || field === 'effort'
+    ? c.json({ error: `Недопустимое значение ${field}. Допустимо — ${TURN_MODEL_ALLOWED}` }, 400)
+    : c.json({ error: 'message must be a non-empty string' }, 400);
+}
+
+function turnModelOf(parsed: TurnModelChoice): TurnModelChoice | undefined {
+  const choice = {
+    ...(parsed.tier !== undefined ? { tier: parsed.tier } : {}),
+    ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+  };
+  return Object.keys(choice).length > 0 ? choice : undefined;
 }
 
 /** The message and its saved attachments, or the response that refuses the body. */
@@ -384,11 +410,12 @@ async function readMultipartMessage(
     return c.json({ error: 'Invalid multipart form data' }, 400);
   }
 
-  const parsed = sendMessageMultipartSchema.pick({ message: true }).safeParse(body);
-  if (!parsed.success) {
-    return c.json({ error: 'message must be a non-empty string' }, 400);
-  }
+  const parsed = sendMessageMultipartSchema
+    .pick({ message: true, tier: true, effort: true })
+    .safeParse(body);
+  if (!parsed.success) return refuseMessageBody(c, parsed.error.issues);
   const { message } = parsed.data;
+  const turnModel = turnModelOf(parsed.data);
 
   const fileEntries: File[] = [];
   for (const entry of formEntries(body.files)) {
@@ -407,13 +434,14 @@ async function readMultipartMessage(
   ) {
     return c.json({ error: 'message must be a non-empty string' }, 400);
   }
-  if (fileEntries.length === 0) return { message, savedFiles: [] };
+  const choice = turnModel !== undefined ? { turnModel } : {};
+  if (fileEntries.length === 0) return { message, savedFiles: [], ...choice };
   const result = await persistUploadedFiles(conversationId, fileEntries.map(uploadEntryFromFile));
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);
   }
   getLog().info({ conversationId, fileCount: result.savedFiles.length }, 'message.files_uploaded');
-  return { message, savedFiles: result.savedFiles };
+  return { message, savedFiles: result.savedFiles, ...choice };
 }
 
 /** A multipart field parsed with `all: true` is absent, one entry, or a list of them. */
@@ -435,10 +463,13 @@ async function readJsonMessage(
   }
 
   const parsed = sendMessageBodySchema.safeParse(body);
-  if (!parsed.success) {
-    return c.json({ error: 'message must be a non-empty string' }, 400);
-  }
-  return { message: parsed.data.message, savedFiles: [] };
+  if (!parsed.success) return refuseMessageBody(c, parsed.error.issues);
+  const turnModel = turnModelOf(parsed.data);
+  return {
+    message: parsed.data.message,
+    savedFiles: [],
+    ...(turnModel !== undefined ? { turnModel } : {}),
+  };
 }
 
 /**

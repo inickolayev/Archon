@@ -94,6 +94,8 @@ export class WebAdapter implements IPlatformAdapter {
       timestamp: Date.now(),
       ...(metadata?.category ? { category: metadata.category } : {}),
       ...(metadata?.workflowResult ? { workflowResult: metadata.workflowResult } : {}),
+      // ChessWin (chesswin-factory#46): what a chat turn's answer was obtained with.
+      ...(metadata?.turnModel ? { turnModel: metadata.turnModel } : {}),
     });
 
     await this.transport.emit(conversationId, event);

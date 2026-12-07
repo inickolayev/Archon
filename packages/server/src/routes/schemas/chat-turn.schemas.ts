@@ -28,3 +28,20 @@ export const unqueueMessageResponseSchema = z
     delivery: messageDeliverySchema,
   })
   .openapi('UnqueueMessageResponse');
+
+/**
+ * The lists core accepts (`turn-model.ts`), restated so the schemas load no database code;
+ * `api.chat-turns.test.ts` holds them equal.
+ */
+export const WIRE_TURN_TIERS = ['small', 'medium', 'large'] as const;
+export const WIRE_TURN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/** A message's model tier and effort (chesswin-factory#46): optional, refused outside the lists. */
+export const turnModelFieldsSchema = {
+  tier: z.enum(WIRE_TURN_TIERS).optional().openapi({
+    description: 'Model tier for this chat from now on: small, medium or large.',
+  }),
+  effort: z.enum(WIRE_TURN_EFFORTS).optional().openapi({
+    description: 'Reasoning effort for this chat from now on: low, medium, high, xhigh or max.',
+  }),
+};

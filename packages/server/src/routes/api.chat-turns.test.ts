@@ -96,3 +96,12 @@ describe('DELETE /api/conversations/{id}/messages/{messageId}/delivery', () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe('the tier and effort lists', () => {
+  test('the wire schema accepts exactly what core accepts', async () => {
+    const { TURN_EFFORTS, TURN_TIERS } = await import('@archon/core/utils/chat-turns');
+    const { WIRE_TURN_EFFORTS, WIRE_TURN_TIERS } = await import('./schemas/chat-turn.schemas');
+    expect([...WIRE_TURN_TIERS]).toEqual([...TURN_TIERS]);
+    expect([...WIRE_TURN_EFFORTS]).toEqual([...TURN_EFFORTS]);
+  });
+});

@@ -24,6 +24,7 @@ import { createLogger } from '@archon/paths';
 import * as store from '../utils/conversation-queue-store';
 import { openTurnInbox } from './turn-inbox';
 import { TURN_CONTINUE_NOTE } from './turn-input';
+import { readTurnModel } from './turn-model';
 import type { QueuedTurnExtra } from './queued-turn';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -150,10 +151,13 @@ export async function runContinuedTurn(input: ContinuedTurnInput): Promise<'ran'
   const { conversationDbId, turnId, recordMessageId, signal, run } = input;
   const now = input.now ?? Date.now;
   if (!(await store.resumeTurnRecord(recordMessageId, turnId, now()))) return 'nothing';
+  const turnModel = await readTurnModel(conversationDbId);
   const inbox = openTurnInbox({ conversationDbId, turnId, recordMessageId, now });
   getLog().info({ conversationDbId, turnId }, 'turn_continuation.started');
   try {
-    await run(TURN_CONTINUE_NOTE, { chatTurn: { turnId, inbox } });
+    await run(TURN_CONTINUE_NOTE, {
+      chatTurn: { turnId, inbox, ...(turnModel !== undefined ? { turnModel } : {}) },
+    });
   } finally {
     await inbox.close();
     await store

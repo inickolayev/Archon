@@ -127,6 +127,14 @@ mock.module('@archon/core/db/codebases', () => ({
   getCodebase: mock(async () => null),
 }));
 
+// ChessWin (chesswin-factory#46): the chat's model choice is written through core's store.
+const realChatTurns = { ...(await import('@archon/core/utils/chat-turns')) };
+const mockRememberTurnModel = mock(async () => undefined);
+mock.module('@archon/core/utils/chat-turns', () => ({
+  ...realChatTurns,
+  rememberTurnModel: mockRememberTurnModel,
+}));
+
 import { registerApiRoutes } from './api';
 
 const MOCK_CONV = {
@@ -399,6 +407,34 @@ describe('POST /api/conversations with message (atomic create+send)', () => {
     expect(body.conversationId).toBe('web-test-abc');
     expect(body.id).toBe('internal-uuid-123');
     expect(body.dispatched).toBe(true);
+  });
+
+  // ChessWin (chesswin-factory#46).
+  test('a first message with a tier and an effort makes them the new chat choice', async () => {
+    mockRememberTurnModel.mockClear();
+    const app = new OpenAPIHono({ defaultHook: validationErrorHook });
+    registerApiRoutes(app, mockWebAdapter, mockLockManager);
+    const response = await app.request('/api/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', tier: 'small', effort: 'low' }),
+    });
+    expect(response.status).toBe(200);
+    expect(mockRememberTurnModel).toHaveBeenCalledWith('internal-uuid-123', {
+      tier: 'small',
+      effort: 'low',
+    });
+  });
+
+  test('an unknown tier is refused before the chat is made', async () => {
+    const app = new OpenAPIHono({ defaultHook: validationErrorHook });
+    registerApiRoutes(app, mockWebAdapter, mockLockManager);
+    const response = await app.request('/api/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', tier: 'huge' }),
+    });
+    expect(response.status).toBe(400);
   });
 
   test('persists user message during atomic creation', async () => {

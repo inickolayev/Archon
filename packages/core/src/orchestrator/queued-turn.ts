@@ -15,6 +15,7 @@ import { createLogger } from '@archon/paths';
 import type { AttachedFile } from '../types';
 import * as store from '../utils/conversation-queue-store';
 import { openTurnInbox, type TurnInbox } from './turn-inbox';
+import { type TurnModelChoice, readTurnModel } from './turn-model';
 import { messagesForNewTurn, removeFiles, takeAttachments } from './turn-input';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -28,6 +29,8 @@ export interface ChatTurnContext {
   /** The turn the messages handed into it are marked as delivered into. */
   readonly turnId: string;
   readonly inbox: TurnInbox;
+  /** The chat's model choice when the turn started; undefined: the personal default. */
+  readonly turnModel?: TurnModelChoice;
 }
 
 export interface QueuedTurnExtra {
@@ -79,12 +82,13 @@ export async function runQueuedTurn(input: QueuedTurnInput): Promise<'ran' | 'no
   }
   await store.startTurnRecord(first.id, turnId, now());
   const files = taken.flatMap(m => takeAttachments(m.id));
+  const turnModel = await readTurnModel(conversationDbId);
   const inbox = openTurnInbox({ conversationDbId, turnId, recordMessageId: first.id, now });
   getLog().info({ conversationDbId, turnId, messages: taken.length }, 'queued_turn.started');
   try {
     await run(messagesForNewTurn(taken), {
       ...(files.length > 0 ? { attachedFiles: files } : {}),
-      chatTurn: { turnId, inbox },
+      chatTurn: { turnId, inbox, ...(turnModel !== undefined ? { turnModel } : {}) },
     });
   } finally {
     await inbox.close();

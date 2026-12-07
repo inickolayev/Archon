@@ -127,6 +127,8 @@ export interface CommandResult {
  */
 export type MessageMetadata = WorkflowMessageMetadata & {
   keyboard?: import('../conversations/telegram-menu').MenuKeyboard;
+  /** ChessWin (chesswin-factory#46): what a chat turn's answer was obtained with. */
+  turnModel?: import('../orchestrator/turn-model').TurnModelUsed;
 };
 
 export { toPersistedMessageMetadata } from './message-metadata';

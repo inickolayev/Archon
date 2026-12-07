@@ -134,7 +134,8 @@ curl http://localhost:3090/api/health
 | PATCH | `/api/conversations/{id}` | Update a conversation (rename) |
 | DELETE | `/api/conversations/{id}` | Soft-delete a conversation |
 | GET | `/api/conversations/{id}/messages` | List messages in a conversation |
-| POST | `/api/conversations/{id}/message` | Send a message to a conversation (JSON, or multipart with attachments; the text may be empty when a recording is attached, which is transcribed into the message) |
+| POST | `/api/conversations/{id}/message` | Send a message to a conversation (JSON, or multipart with attachments; the text may be empty when a recording is attached, which is transcribed into the message). Optional `tier` (`small`, `medium`, `large`) and `effort` (`low`, `medium`, `high`, `xhigh`, `max`) become the chat's model choice; the message is saved `queued` and answered by the running turn at its next step or by one next turn |
+| DELETE | `/api/conversations/{id}/messages/{messageId}/delivery` | Take back a message still `queued`; 409 once the agent has it |
 | POST | `/api/conversations/{id}/stop` | Call off the turn running in a conversation; `{ stopped: false }` when nothing was running |
 | POST | `/api/conversations/{id}/cancel` | Stop the chat reply a turn id names; returns whether it was stopped |
 | GET | `/api/conversations/{id}/image` | The bytes of the image at `?path=` that a reply named, re-validated against the conversation's own roots; `404` for any refusal |

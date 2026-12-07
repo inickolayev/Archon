@@ -7339,6 +7339,16 @@ export interface components {
       message?: string;
       branch?: string;
       fromBranch?: string;
+      /**
+       * @description Model tier for this chat from now on: small, medium or large.
+       * @enum {string}
+       */
+      tier?: 'small' | 'medium' | 'large';
+      /**
+       * @description Reasoning effort for this chat from now on: low, medium, high, xhigh or max.
+       * @enum {string}
+       */
+      effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     };
     SuccessResponse: {
       success: boolean;
@@ -7370,10 +7380,30 @@ export interface components {
     };
     SendMessageBody: {
       message: string;
+      /**
+       * @description Model tier for this chat from now on: small, medium or large.
+       * @enum {string}
+       */
+      tier?: 'small' | 'medium' | 'large';
+      /**
+       * @description Reasoning effort for this chat from now on: low, medium, high, xhigh or max.
+       * @enum {string}
+       */
+      effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     };
     SendMessageMultipartBody: {
       /** @description The message text. May be empty only when one of the files is a recording, which is transcribed into the message. */
       message: string;
+      /**
+       * @description Model tier for this chat from now on: small, medium or large.
+       * @enum {string}
+       */
+      tier?: 'small' | 'medium' | 'large';
+      /**
+       * @description Reasoning effort for this chat from now on: low, medium, high, xhigh or max.
+       * @enum {string}
+       */
+      effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       /** @description Repeated files parts, each at most 10485760 bytes. Upload MIME type restrictions apply. */
       files?: string[];
     };

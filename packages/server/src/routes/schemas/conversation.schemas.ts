@@ -2,7 +2,7 @@
  * Zod schemas for conversation and message API endpoints.
  */
 import { z } from '@hono/zod-openapi';
-import { messageDeliverySchema } from './chat-turn.schemas';
+import { messageDeliverySchema, turnModelFieldsSchema } from './chat-turn.schemas';
 import { conversationRowSchema } from '@archon/core/schemas/conversation';
 import { messageRowSchema } from '@archon/core/schemas/message';
 import { MAX_FILES_PER_MESSAGE, MAX_UPLOAD_BYTES } from '../../uploads/attachments';
@@ -43,6 +43,8 @@ export const createConversationBodySchema = z
     // ChessWin: the chat's working branch, made before the chat answers (chesswin-factory#45).
     branch: z.string().min(1).optional(),
     fromBranch: z.string().min(1).optional(),
+    // ChessWin (chesswin-factory#46): the first message's model tier and effort.
+    ...turnModelFieldsSchema,
   })
   .strict()
   .openapi('CreateConversationBody');
@@ -88,7 +90,7 @@ export const listMessagesQuerySchema = z.object({
 /** GET /api/conversations/:id/messages response. */
 export const messageListResponseSchema = z.array(messageSchema).openapi('MessageListResponse');
 
-const sharedMessageSchema = z.object({ message: z.string().min(1) });
+const sharedMessageSchema = z.object({ message: z.string().min(1), ...turnModelFieldsSchema });
 
 /** POST /api/conversations/:id/message JSON request body. */
 export const sendMessageBodySchema = sharedMessageSchema.openapi('SendMessageBody');

@@ -30,3 +30,10 @@ export {
 } from '../orchestrator/turn-continuation';
 export { finishChatBranchTurn } from '../conversations/chat-branch-turn';
 export type { ConversationRef, RunningTurn } from './conversation-queue-store';
+export {
+  rememberTurnModel,
+  TURN_EFFORTS,
+  TURN_MODEL_ALLOWED,
+  TURN_TIERS,
+  type TurnModelChoice,
+} from '../orchestrator/turn-model';
