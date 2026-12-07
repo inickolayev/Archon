@@ -30,7 +30,7 @@ import {
   runGit,
   tryGit,
 } from './chat-branch-git';
-import { wipExcludedPaths, wipExcludedPatterns } from './chat-branch-secrets';
+import { SECRET_PATTERNS, wipExcludedPaths, wipExcludedPatterns } from './chat-branch-secrets';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
@@ -82,7 +82,7 @@ export async function pushChatBranch(input: ChatBranchPushInput): Promise<ChatBr
   }
 
   const wip = await commitLeftovers(input);
-  const delivery = await deliver(worktree, branch);
+  const delivery = await deliver(input);
   const parts = [deliveryLine(branch, delivery, wip.commit)];
   if (wip.skipped.length > 0) {
     parts.push(`Не вошли в WIP-коммит (секреты, остались в worktree): ${wip.skipped.join(', ')}.`);
@@ -159,7 +159,7 @@ type Delivery =
   | { kind: 'not_in_origin' }
   | { kind: 'failed'; reason: string; unpushed: number };
 
-async function deliver(worktree: string, branch: string): Promise<Delivery> {
+async function deliver({ worktree, branch, repo }: ChatBranchPushInput): Promise<Delivery> {
   const head = await runGit(worktree, ['rev-parse', 'HEAD']);
   const before = await readOrigin(worktree, branch);
   if (before.kind === 'failed') return before;
@@ -167,6 +167,16 @@ async function deliver(worktree: string, branch: string): Promise<Delivery> {
   // A chat that never committed does not leave an empty branch in origin.
   if (before.sha === null && (await countOwnCommits(worktree, branch)) === 0) {
     return { kind: 'not_in_origin' };
+  }
+  const leak = await findSecretInUnpushed(worktree, repo);
+  if (leak !== null) {
+    return {
+      kind: 'failed',
+      reason:
+        `коммит ${leak.commit} добавляет «${leak.path}», похожий на секрет. ` +
+        'Историю движок не переписывает: что делать с этим коммитом, решает человек',
+      unpushed: await countUnpushedCommits(worktree),
+    };
   }
   const push = await tryGit(
     worktree,
@@ -184,6 +194,42 @@ async function deliver(worktree: string, branch: string): Promise<Delivery> {
   const after = await readOrigin(worktree, branch);
   if (after.kind === 'failed') return after;
   return { kind: 'pushed', originHead: after.sha ?? head };
+}
+
+/**
+ * The first commit not yet in origin that adds a path the WIP commit would have kept out:
+ * a key the agent forced in, the copied `.env`. Null when there is none.
+ */
+async function findSecretInUnpushed(
+  worktree: string,
+  repo: string
+): Promise<{ commit: string; path: string } | null> {
+  const patterns = await wipExcludedPatterns(repo).catch(() => [...SECRET_PATTERNS]);
+  const commits = (
+    await runGit(worktree, ['rev-list', '--reverse', 'HEAD', '--not', `--remotes=${CHAT_REMOTE}`])
+  )
+    .split('\n')
+    .filter(sha => sha.length > 0);
+  for (const commit of commits) {
+    const added = (
+      await runGit(worktree, [
+        'diff-tree',
+        '--root',
+        '--no-commit-id',
+        '-r',
+        '--no-renames',
+        '--name-only',
+        '--diff-filter=A',
+        '-z',
+        commit,
+      ])
+    )
+      .split('\0')
+      .filter(path => path.length > 0);
+    const path = wipExcludedPaths(added, patterns)[0];
+    if (path !== undefined) return { commit, path };
+  }
+  return null;
 }
 
 async function readOrigin(

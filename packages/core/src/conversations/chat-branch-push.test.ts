@@ -300,24 +300,53 @@ describe('secrets stay out of the WIP commit', () => {
     expect(pushed.skipped).toEqual(['id_rsa']);
   });
 
-  test("the chat worktree's info/exclude lists them after creation", async () => {
-    const excludePath = await git(
-      worktree,
-      'rev-parse',
-      '--path-format=absolute',
-      '--git-path',
-      'info/exclude'
-    );
-    const exclude = await readFile(excludePath, 'utf8');
-
-    for (const entry of ['/.env', '/conf/local.json', '/shared', '.env*', '*.pem', 'secrets/']) {
-      expect(exclude).toContain(entry);
-    }
+  test('the chat worktree hides them from git, the base tree and other worktrees do not', async () => {
     // The linked path is a symlink git would otherwise add as a file.
     await rm(join(worktree, 'shared'), { recursive: true, force: true });
     await symlink(join(project.repo, 'shared'), join(worktree, 'shared'));
+    await writeFile(join(worktree, '.npmrc'), '//registry/:_authToken=x\n');
+
     expect(await git(worktree, 'status', '--porcelain')).toBe('');
+
+    // The repository's shared info/exclude is untouched: a run's worktree and the base
+    // tree see these files, and their own commits decide about them.
+    const shared = await git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+    const infoExclude = await readFile(join(shared, 'info', 'exclude'), 'utf8').catch(() => '');
+    expect(infoExclude).not.toContain('chesswin-factory#45');
+    expect(await git(project.repo, 'status', '--porcelain')).toContain('.env');
+    const run = join(project.root, 'run-worktree');
+    await git(project.repo, 'worktree', 'add', '-q', '-b', 'run/1', run);
+    await writeFile(join(run, '.npmrc'), 'registry=x\n');
+    expect(await git(run, 'status', '--porcelain')).toContain('.npmrc');
   });
+});
+
+describe('a secret in a commit never reaches origin', () => {
+  test.each([
+    ['a key the agent forced in', 'deploy.pem'],
+    ['the copied .env', '.env'],
+  ])(
+    '%s: the push is refused, naming the path and the commit; history is left alone',
+    async (_what, path) => {
+      await commitFile(worktree, 'ok.txt', 'ok\n');
+      await afterTurn();
+      const before = await originHead(project.remote, branch);
+      await writeFile(join(worktree, path), 'SECRET=1\n');
+      await git(worktree, 'add', '-f', path);
+      await git(worktree, 'commit', '-qm', 'oops');
+      const leaking = await git(worktree, 'rev-parse', 'HEAD');
+      await commitFile(worktree, 'later.txt', 'later\n');
+      const head = await git(worktree, 'rev-parse', 'HEAD');
+
+      const refused = await afterTurn('t2');
+
+      expect(refused.pushed).toBe(false);
+      expect(refused.line).toContain(path);
+      expect(refused.line).toContain(leaking);
+      expect(await originHead(project.remote, branch)).toBe(before);
+      expect(await git(worktree, 'rev-parse', 'HEAD')).toBe(head);
+    }
+  );
 });
 
 describe('the turn hook', () => {

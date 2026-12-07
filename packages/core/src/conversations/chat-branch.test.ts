@@ -101,10 +101,13 @@ describe('the automatic branch', () => {
   });
 
   test('the base tree is not edited', async () => {
+    // The base tree's own untracked files (the project's .env) are its business.
+    const before = await git(project.repo, 'status', '--porcelain');
     const ensured = await chatOnAutoBranch();
     await writeFile(join(ensured.cwd as string, 'new-file.txt'), 'chat work\n');
 
-    expect(await git(project.repo, 'status', '--porcelain')).toBe('');
+    expect(await git(project.repo, 'status', '--porcelain')).toBe(before);
+    expect(before).not.toContain('new-file.txt');
   });
 
   test('a chat bound to the base tree by /worktree remove gets its branch too', async () => {
