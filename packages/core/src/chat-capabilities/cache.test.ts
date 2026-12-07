@@ -78,6 +78,58 @@ describe('CapabilityCache', () => {
     expect((await cache.get('k', source.load)).value).toBe(1);
   });
 
+  test('a refresh is honoured at most once per 30 s per key', async () => {
+    let now = 0;
+    const cache = new CapabilityCache<number>(5 * 60_000, () => now);
+    const source = counter();
+    await cache.get('k', source.load);
+    await cache.get('k', source.load, true);
+    now = 10_000;
+    const again = await cache.get('k', source.load, true);
+    expect(source.calls()).toBe(2);
+    expect(again.value).toBe(2);
+    now = 40_001;
+    expect((await cache.get('k', source.load, true)).value).toBe(3);
+    // Another key has its own allowance.
+    expect((await cache.get('other', source.load, true)).value).toBe(4);
+  });
+
+  test('at most two sessions are probed at once; the rest wait their turn', async () => {
+    const cache = new CapabilityCache<number>(60_000, () => 0);
+    const gates = [0, 1, 2].map(() => Promise.withResolvers<number>());
+    const started: number[] = [];
+    const reads = gates.map((gate, i) =>
+      cache.get(`k${String(i)}`, () => {
+        started.push(i);
+        return gate.promise;
+      })
+    );
+    await Promise.resolve();
+    expect(started).toEqual([0, 1]);
+    gates[0]?.resolve(10);
+    await reads[0];
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(started).toEqual([0, 1, 2]);
+    gates[1]?.resolve(11);
+    gates[2]?.resolve(12);
+    expect((await Promise.all(reads)).map(r => r.value)).toEqual([10, 11, 12]);
+  });
+
+  test('expired entries are dropped and the size is bounded', async () => {
+    let now = 0;
+    const cache = new CapabilityCache<number>(60_000, () => now, { maxEntries: 3 });
+    for (const key of ['a', 'b', 'c']) await cache.get(key, counter().load);
+    expect(cache.size()).toBe(3);
+    now = 1;
+    await cache.get('d', counter().load);
+    // The oldest goes when the bound is reached.
+    expect(cache.size()).toBe(3);
+    now = 60_002;
+    cache.put('e', 5);
+    // Every entry older than the time to live is gone.
+    expect(cache.size()).toBe(1);
+  });
+
   test('what a live turn reported replaces the cached entry and its time', async () => {
     let now = 0;
     const cache = new CapabilityCache<number>(60_000, () => now);
