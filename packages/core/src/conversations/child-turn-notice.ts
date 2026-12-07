@@ -133,18 +133,6 @@ export function wakeSource(metadata: unknown): string | null {
   return source === CHILD_TURN_SOURCE || source === CHAT_SENT_SOURCE ? source : null;
 }
 
-/** Machine messages to the chat since a person last wrote in it. */
-export function unattendedWakes(messages: readonly NoticeMessage[]): number {
-  let count = 0;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message === undefined || message.role !== 'user') continue;
-    if (wakeSource(message.metadata) === null) break;
-    count += 1;
-  }
-  return count;
-}
-
 /** The brake's limit, overridable with `CHAT_MAX_UNATTENDED_WAKES`. */
 export function maxUnattendedWakes(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.CHAT_MAX_UNATTENDED_WAKES;

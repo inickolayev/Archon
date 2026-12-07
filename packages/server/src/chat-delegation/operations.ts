@@ -16,15 +16,12 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { ChatCaller, ChatOperations } from '@archon/core/conversations/chat-delegation';
 import { childDepthRefusal, setConversationParent } from '@archon/core/conversations/chat-parent';
-import { maxUnattendedWakes, unattendedWakes } from '@archon/core/conversations/child-turn-notice';
+import { maxUnattendedWakes } from '@archon/core/conversations/child-turn-notice';
+import { countUnattendedWakes } from '@archon/core/conversations/chat-wakes';
 import * as conversationDb from '@archon/core/db/conversations';
-import * as messageDb from '@archon/core/db/messages';
 import type { InProcessApp } from '../mcp/api-client';
 import { chatToolHandlers, type ChatToolDeps, type ChatToolHandlers } from '../mcp/chat-tools';
 import { createActingApiCall } from './acting-api-call';
-
-/** How far back a chat's history is read for the brake on machine wakes. */
-const WAKE_HISTORY_LIMIT = 200;
 
 /** The tool's answer as a value; a tool error becomes an error with the API's message. */
 function valueOf(result: CallToolResult): unknown {
@@ -55,7 +52,7 @@ async function wakeRefusal(conversationId: string, caller: ChatCaller): Promise<
   // An unknown chat is the route's to refuse, with its own words.
   if (target === null) return null;
   const limit = maxUnattendedWakes();
-  const woken = unattendedWakes(await messageDb.listMessages(target.id, WAKE_HISTORY_LIMIT));
+  const woken = await countUnattendedWakes(target.id);
   return woken >= limit
     ? `чат ${conversationId} уже ${woken} раз подряд разбужен без сообщения человека — ` +
         'дождитесь, пока в нём напишет человек'

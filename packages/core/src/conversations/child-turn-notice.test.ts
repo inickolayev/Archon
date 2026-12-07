@@ -9,7 +9,6 @@ import {
   childTurnNotice,
   maxUnattendedWakes,
   readChildTurn,
-  unattendedWakes,
   wakeSource,
   type NoticeMessage,
 } from './child-turn-notice';
@@ -103,15 +102,6 @@ describe('the notice', () => {
 });
 
 describe('waking without a person', () => {
-  test('counts the machine messages since the person last wrote', () => {
-    const fromChild = user('n', { source: CHILD_TURN_SOURCE });
-    const fromChat = user('m', { source: CHAT_SENT_SOURCE });
-    expect(unattendedWakes([])).toBe(0);
-    expect(unattendedWakes([user('человек'), assistant('a'), fromChild, assistant('b')])).toBe(1);
-    expect(unattendedWakes([fromChild, assistant('a'), fromChat, fromChild])).toBe(3);
-    expect(unattendedWakes([fromChild, fromChild, user('человек'), fromChild])).toBe(1);
-  });
-
   test('the limit has a default and an override', () => {
     expect(maxUnattendedWakes({})).toBe(30);
     expect(maxUnattendedWakes({ CHAT_MAX_UNATTENDED_WAKES: '5' })).toBe(5);

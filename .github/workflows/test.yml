@@ -488,6 +488,12 @@ jobs:
           ARCHON_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: bun test packages/core/src/db/resource-slots.postgres.integration.test.ts
 
+      # ChessWin (chesswin-factory#47): the brake on chats waking each other is counted in SQL.
+      - name: Run Postgres chat wakes test
+        env:
+          ARCHON_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: bun test packages/core/src/conversations/chat-wakes.integration.test.ts
+
       - name: Run Postgres provider-attempt test
         env:
           ARCHON_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres

@@ -192,6 +192,21 @@ describe('no endless waking', () => {
     expect(said.length).toBe(1);
   });
 
+  test('wake turns that each write many rows still hit the brake', async () => {
+    process.env.CHAT_MAX_UNATTENDED_WAKES = '3';
+    await addMessage('coordinator', 'user', 'веди разработчика'); // the person, once
+    const end = { conversationId: 'web-developer', outcome: 'answered' as const, actor: person };
+    const results: string[] = [];
+    for (let round = 0; round < 5; round += 1) {
+      results.push(await notifyParentOfTurn(end, dispatch));
+      // The woken turn works: tool calls and thinking fill the history far past a page.
+      for (let row = 0; row < 120; row += 1) {
+        await addMessage('coordinator', 'assistant', `шаг ${round}.${row}`);
+      }
+    }
+    expect(results).toEqual(['notified', 'notified', 'notified', 'held', 'held']);
+  });
+
   test('a word from the person lets the chat be woken again', async () => {
     process.env.CHAT_MAX_UNATTENDED_WAKES = '1';
     const end = { conversationId: 'web-developer', outcome: 'answered' as const, actor: person };

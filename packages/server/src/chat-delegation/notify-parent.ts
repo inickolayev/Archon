@@ -24,16 +24,16 @@ import {
   childTurnNotice,
   maxUnattendedWakes,
   readChildTurn,
-  unattendedWakes,
   wakesHeldNotice,
   type ChildTurnOutcome,
 } from '@archon/core/conversations/child-turn-notice';
+import { countUnattendedWakes } from '@archon/core/conversations/chat-wakes';
 import * as conversationDb from '@archon/core/db/conversations';
 import * as messageDb from '@archon/core/db/messages';
 import { queuedDeliveryMetadata } from '@archon/core/utils/chat-turns';
 import { getLog } from '../server-log';
 
-/** How much of a history is read: the child's last turn, the parent's run of machine wakes. */
+/** How much of the child's history is read for its last turn. */
 const HISTORY_LIMIT = 200;
 
 export interface ChildTurnEnd {
@@ -75,7 +75,7 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
 
   const person = parent.user_id ?? (end.actor.kind === 'user' ? end.actor.userId : null);
   const limit = maxUnattendedWakes();
-  const woken = unattendedWakes(await messageDb.listMessages(parent.id, HISTORY_LIMIT));
+  const woken = await countUnattendedWakes(parent.id);
   await messageDb.addMessage(
     parent.id,
     'user',
