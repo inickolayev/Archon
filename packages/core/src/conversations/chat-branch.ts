@@ -89,6 +89,9 @@ function refuse(reason: string): ChatBranchResult {
  * no worktree yet. A chat without a project, of a folder project, or already in a worktree
  * is returned as it is. A worktree that cannot be made fails the turn: running it in the
  * base tree instead would be the very thing this exists to stop.
+ *
+ * A chat whose worktree cleanup removed (everything in it was in origin) gets its branch
+ * back: a new worktree on the same branch, at its head in origin.
  */
 export async function ensureChatBranch(
   conversation: Conversation,
@@ -96,19 +99,32 @@ export async function ensureChatBranch(
 ): Promise<Conversation> {
   const codebase = codebases.find(c => c.id === conversation.codebase_id);
   if (codebase === undefined || codebase.kind === 'folder') return conversation;
-  if (conversation.isolation_env_id !== null) return conversation;
-  // `/worktree remove` points the chat back at the base tree; that is no branch either.
-  if (conversation.cwd !== null && conversation.cwd !== codebase.default_cwd) return conversation;
+  const branch = await branchToRestore(conversation, codebase);
+  if (branch === null) return conversation;
 
-  const result = await attachBranch(conversation, codebase, {
-    branch: autoChatBranchName(conversation.id),
-  });
+  const result = await attachBranch(conversation, codebase, { branch });
   if (!result.ok) throw new Error(`Рабочая ветка чата не создана: ${result.reason}`);
   getLog().info(
     { conversationId: conversation.id, branch: result.branch, workingPath: result.workingPath },
     'chat_branch.auto_created'
   );
   return result.conversation;
+}
+
+/** The branch a chat about to take a turn must be put on, or null when it is where it works. */
+async function branchToRestore(
+  conversation: Conversation,
+  codebase: Codebase
+): Promise<string | null> {
+  const auto = autoChatBranchName(conversation.id);
+  if (conversation.isolation_env_id === null) {
+    // `/worktree remove` points the chat back at the base tree; that is no branch either.
+    const elsewhere = conversation.cwd !== null && conversation.cwd !== codebase.default_cwd;
+    return elsewhere ? null : auto;
+  }
+  const env = await isolationEnvDb.getById(conversation.isolation_env_id);
+  if (env?.status === 'active') return null;
+  return env !== null && isChatBranchEnv(env) ? env.branch_name : auto;
 }
 
 /**
