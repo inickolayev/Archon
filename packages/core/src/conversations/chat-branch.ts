@@ -144,6 +144,9 @@ export async function checkChatBranchRequest(
   if (!(await isValidBranchName(repo, request.branch))) {
     return `недопустимое имя ветки: «${request.branch}»`;
   }
+  if (request.fromBranch !== undefined && !(await isValidBranchName(repo, request.fromBranch))) {
+    return `недопустимое имя базы: «${request.fromBranch}»`;
+  }
   if ((await protectedBranches(codebase)).has(request.branch)) {
     return `ветку по умолчанию чату не дают: «${request.branch}» — база проекта. Назовите рабочую ветку`;
   }

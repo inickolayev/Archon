@@ -224,6 +224,30 @@ describe('a named branch', () => {
     }
   );
 
+  test.each(['--detach', '-f', 'ma*', 'ma?n', 'ma[i]n', 'a..b', '@{-1}', ''])(
+    'an invalid base (%s) is refused before git sees it, and binds nothing',
+    async from => {
+      const conversation = await insertConversation(db, codebase.id);
+      const branches = await git(project.repo, 'branch', '--list');
+
+      const { result, after } = await bound(conversation, 'feat/from-check', from);
+
+      expect(result.ok).toBe(false);
+      expect(!result.ok && result.reason).toContain('недопустимое имя базы');
+      expect(after).toMatchObject({ cwd: null, isolation_env_id: null });
+      expect(await git(project.repo, 'branch', '--list')).toBe(branches);
+    }
+  );
+
+  test.each(['ma*', 'ma?n', '-x'])('an invalid branch name (%s) is refused', async name => {
+    const conversation = await insertConversation(db, codebase.id);
+
+    const { result } = await bound(conversation, name);
+
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toContain('недопустимое имя ветки');
+  });
+
   test('a chat already on a named branch is not moved', async () => {
     const conversation = await insertConversation(db, codebase.id);
     const { after: onNamed } = await bound(conversation, 'feat/a');
