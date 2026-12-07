@@ -11,6 +11,10 @@ interface ChatListProps {
   onSelect: (conversationId: string) => void;
   /** Who is who — a chat says whose it is when the answer is not obvious. */
   directory?: Directory;
+  /** ChessWin (chesswin-factory#48): the project each chat belongs to, in All chats. */
+  projectLabel?: (conversation: ConversationSummary) => string;
+  /** What an empty list says. */
+  emptyText?: string;
 }
 
 /**
@@ -30,13 +34,11 @@ export function ChatList({
   activeId,
   onSelect,
   directory = EMPTY_DIRECTORY,
+  projectLabel,
+  emptyText = 'No chats in this project yet.',
 }: ChatListProps): ReactElement {
   if (conversations.length === 0) {
-    return (
-      <p className="px-3 py-4 text-center text-console-11 text-text-tertiary">
-        No chats in this project yet.
-      </p>
-    );
+    return <p className="px-3 py-4 text-center text-console-11 text-text-tertiary">{emptyText}</p>;
   }
 
   return (
@@ -66,6 +68,9 @@ export function ChatList({
               </span>
               <span className="flex items-center gap-1.5 font-mono text-console-10 text-text-tertiary">
                 <PlatformBadge platformType={conversation.platformType} />
+                {projectLabel !== undefined ? (
+                  <span className="truncate text-text-secondary">{projectLabel(conversation)}</span>
+                ) : null}
                 <span>
                   {conversation.lastActivityAt !== null
                     ? relativeTime(conversation.lastActivityAt)

@@ -4,6 +4,7 @@ import { NewChatOnBranch, type ChatBranchRequest } from './NewChatOnBranch';
 import { PlatformBadge } from './PlatformBadge';
 import { conversationLabel, type ConversationSummary } from '../primitives/conversation';
 import type { Directory } from '../primitives/author';
+import type { Project } from '../primitives/project';
 
 // console-token-exception w-[min(320px,calc(100vw-40px))] -- The menu narrows on a phone and keeps a margin from the viewport edge.
 const MENU_WIDTH = 'w-[min(320px,calc(100vw-40px))]';
@@ -18,6 +19,15 @@ interface ChatPickerProps {
   onNewChatOnBranch?: (request: ChatBranchRequest) => Promise<void>;
   /** Who is who — the list says whose chat each row is. */
   directory?: Directory;
+  /**
+   * ChessWin (chesswin-factory#48): in All chats, the project an unsent chat is created in
+   * (null for none), chosen beside `New chat`.
+   */
+  projectChoice?: {
+    projects: readonly Project[];
+    value: string | null;
+    onChange: (projectId: string | null) => void;
+  };
 }
 
 /**
@@ -38,6 +48,7 @@ export function ChatPicker({
   onNewChat,
   onNewChatOnBranch,
   directory,
+  projectChoice,
 }: ChatPickerProps): ReactElement {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -64,6 +75,24 @@ export function ChatPicker({
 
   return (
     <div ref={rootRef} className="relative flex shrink-0 items-center gap-1.5">
+      {projectChoice !== undefined && activeId === null ? (
+        <select
+          aria-label="Project"
+          value={projectChoice.value ?? ''}
+          onChange={e => {
+            projectChoice.onChange(e.target.value === '' ? null : e.target.value);
+          }}
+          className="max-w-45 rounded-md border bg-transparent px-2 py-1 text-console-11 text-text-secondary"
+          style={{ borderColor: 'var(--border-bright)' }}
+        >
+          <option value="">No project</option>
+          {projectChoice.projects.map(project => (
+            <option key={project.id} value={project.id}>
+              {project.name}
+            </option>
+          ))}
+        </select>
+      ) : null}
       <button
         type="button"
         onClick={() => {

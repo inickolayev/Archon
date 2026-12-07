@@ -26,6 +26,11 @@ export type {
   ProviderEvent,
   ProviderWarning,
   TokenUsage,
+  DescribeSessionRequest,
+  ChatSessionCapabilities,
+  SessionCommand,
+  SessionMcpServer,
+  SessionMcpServerStatus,
 } from '@archon/provider-contract';
 export {
   CONTAINER_ENV_DENYLIST,

@@ -114,6 +114,41 @@ const OURS: Record<string, string[]> = {
     'packages/cli/src/commands/workflow-source-global.ts',
     'packages/cli/src/commands/workflow-source-global.test.ts',
     'packages/cli/src/commands/workflow-source-global.integration.spec.ts',
+  ], // chesswin-factory#48: a chat says what it can run with `/` and which MCP servers it has.
+  'a chat knows its skills, commands and MCP servers': [
+    'packages/provider-contract/src/session-capabilities.ts',
+    'packages/providers/src/claude/describe-session.ts',
+    'packages/providers/src/claude/describe-session.test.ts',
+    'packages/core/src/chat-capabilities/index.ts',
+    'packages/core/src/chat-capabilities/service.ts',
+    'packages/core/src/chat-capabilities/source.ts',
+    'packages/core/src/chat-capabilities/source.test.ts',
+    'packages/core/src/chat-capabilities/cache.ts',
+    'packages/core/src/chat-capabilities/cache.test.ts',
+    'packages/core/src/chat-capabilities/redact.ts',
+    'packages/core/src/chat-capabilities/redact.test.ts',
+    'packages/core/src/chat-capabilities/engine-commands.ts',
+    'packages/core/src/chat-capabilities/slash-route.ts',
+    'packages/core/src/chat-capabilities/slash-route.test.ts',
+    'packages/core/src/chat-capabilities/format.ts',
+    'packages/core/src/orchestrator/session-commands.test.ts',
+    'packages/server/src/routes/api.capabilities.ts',
+    'packages/server/src/routes/api.capabilities.test.ts',
+    'packages/server/src/routes/schemas/capabilities.schemas.ts',
+    'packages/server/src/mcp/capability-tools.ts',
+    'packages/server/src/mcp/capability-tools.test.ts',
+  ],
+  'the console shows every chat, suggests `/` commands and lists MCP servers': [
+    'packages/web/src/experiments/console/lib/all-chats.ts',
+    'packages/web/src/experiments/console/skills/chats.ts',
+    'packages/web/src/experiments/console/components/AllChatsRail.tsx',
+    'packages/web/src/experiments/console/components/AllChatsRail.dom.test.tsx',
+    'packages/web/src/experiments/console/components/SlashSuggestions.tsx',
+    'packages/web/src/experiments/console/components/SlashSuggestions.dom.test.tsx',
+    'packages/web/src/experiments/console/routes/AllChatsHeading.tsx',
+    'packages/web/src/experiments/console/routes/ChatPage.all-chats.dom.test.tsx',
+    'packages/web/src/experiments/console/factory/mcp/McpServersPage.tsx',
+    'packages/web/src/experiments/console/factory/mcp/McpServersPage.dom.test.tsx',
   ],
   // A chat of a git project works in its own worktree on its own branch, and whatever a turn
   // did is in origin when it ends (chesswin-factory#45, ADR 0012).
@@ -237,6 +272,31 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
   // of the Factory's pack is refused again (chesswin-factory#40).
   'the Factory runs its global pack under a pinned --workflow-source (wiring)': [
     ['packages/cli/src/commands/workflow-run-source-check.ts', 'workflowSourceAdmits('],
+  ], // Without these the files above survive and nothing calls them: `/name` goes to the model as
+  // plain text, `/skill` and `/mcp` are unknown commands, the routes and tools are not served
+  // and the console has no All chats, no `/` suggestions and no MCP page (chesswin-factory#48).
+  'a chat knows its skills, commands and MCP servers (wiring)': [
+    ['packages/core/src/orchestrator/orchestrator-agent.ts', 'findSessionCommand('],
+    ['packages/core/src/orchestrator/orchestrator-agent.ts', 'answerCapabilityCommand('],
+    ['packages/providers/src/claude/provider.ts', 'observeSessionCapabilities('],
+    ['packages/providers/src/claude/provider.ts', 'describeClaudeSession('],
+    ['packages/providers/src/registry.ts', 'describeSession'],
+    ['packages/core/src/services/provider-admission.ts', 'describeSession'],
+    ['packages/provider-contract/src/plugin/wire.ts', "'onSessionCapabilities'"],
+    ['packages/server/src/routes/api.ts', 'registerCapabilityRoutes('],
+    ['packages/server/src/mcp/archon-mcp-server.ts', 'registerCapabilityTools('],
+    [
+      'packages/web/src/experiments/console/ConsoleApp.tsx',
+      '<Route path="chat" element={<ChatPage />} />',
+    ],
+    ['packages/web/src/experiments/console/ConsoleApp.tsx', '<McpServersPage />'],
+    ['packages/web/src/experiments/console/components/ProjectRail.tsx', '<RailModeSwitch'],
+    ['packages/web/src/experiments/console/components/ChatComposer.tsx', 'useSlashSuggestions('],
+    ['packages/web/src/experiments/console/routes/ChatPage.tsx', 'allChatsKey('],
+    [
+      'packages/web/src/experiments/console/primitives/conversation.ts',
+      'codebaseId: raw.codebase_id',
+    ],
   ],
   // Without these the files above survive and nothing calls them: chats edit the project's
   // base tree again, a turn's work stays unpushed, and `/branch` goes to the model
@@ -247,10 +307,8 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
       'ensureChatBranch(conversation, codebases)',
     ],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'finishChatBranchTurn('],
-    [
-      'packages/core/src/orchestrator/orchestrator-agent.ts',
-      "ChessWin: the chat's working branch (chesswin-factory#45)",
-    ],
+    // `/branch` is answered by the engine because it is on the engine's command list (#48).
+    ['packages/core/src/chat-capabilities/engine-commands.ts', "name: 'branch'"],
     ['packages/core/src/orchestrator/prompt-builder.ts', 'chatBranchPromptSection('],
     ['packages/core/src/handlers/command-handler.ts', 'handleBranchCommand('],
     ['packages/core/package.json', './conversations/chat-branch-api'],
@@ -274,6 +332,7 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'observeChunk: context.chatTurn'],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'withTurnModelCaption('],
     ['packages/core/src/orchestrator/orchestrator-agent.ts', 'handleModelCommand('],
+    ['packages/core/src/chat-capabilities/engine-commands.ts', "name: 'model'"],
     ['packages/core/src/conversations/inbound-message.ts', 'persistInboundMessageRow('],
     ['packages/server/src/index.ts', 'startChatTurnRecovery('],
     ['packages/server/src/routes/api.ts', 'registerChatTurnRoutes('],

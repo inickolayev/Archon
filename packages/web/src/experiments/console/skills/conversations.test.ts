@@ -32,13 +32,21 @@ test('creates and lists project chats with generated inputs and platform ids', a
           title: null,
           last_activity_at: null,
           user_id: null,
+          codebase_id: 'p/1',
         },
       ])
     );
   }) as typeof fetch;
   expect(await createConversation('p/1', 'hello')).toEqual({ conversationId: 'web-1', id: 'db-1' });
   expect(await listConversations('p/1')).toEqual([
-    { id: 'web-1', platformType: 'web', title: null, lastActivityAt: null, userId: null },
+    {
+      id: 'web-1',
+      platformType: 'web',
+      title: null,
+      lastActivityAt: null,
+      userId: null,
+      codebaseId: 'p/1',
+    },
   ]);
   expect(calls).toEqual(['/api/conversations', '/api/conversations?codebaseId=p%2F1&mine=true']);
 });
