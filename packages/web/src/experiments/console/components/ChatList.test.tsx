@@ -203,3 +203,32 @@ describe('ChatList — whose chat is this', () => {
     expect(html).not.toContain('Igor Nikolaev');
   });
 });
+
+// ChessWin (chesswin-factory#47): a chat created by another chat says so.
+describe('ChatList — a chat created by a chat', () => {
+  test('names its parent by title when the parent is in the list', () => {
+    const html = renderToStaticMarkup(
+      <ChatList
+        conversations={[
+          conv({ id: 'web-a', dbId: 'conv-a', title: 'Coordinator' }),
+          conv({ id: 'web-b', dbId: 'conv-b', title: 'Developer', parentId: 'conv-a' }),
+        ]}
+        activeId={null}
+        onSelect={() => undefined}
+      />
+    );
+    expect(html).toContain('← Coordinator');
+    expect(html.match(/←/g)?.length).toBe(1);
+  });
+
+  test('still marks a child whose parent is not in this list', () => {
+    const html = renderToStaticMarkup(
+      <ChatList
+        conversations={[conv({ id: 'web-b', title: 'Developer', parentId: 'conv-elsewhere' })]}
+        activeId={null}
+        onSelect={() => undefined}
+      />
+    );
+    expect(html).toContain('← parent chat');
+  });
+});

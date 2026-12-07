@@ -287,9 +287,12 @@ export async function listConversations(
     codebaseId?: string;
     excludeEmpty?: boolean;
     userId?: string;
+    /** ChessWin (chesswin-factory#47): only the chats this chat created. */
+    parentConversationId?: string;
   } = {}
 ): Promise<readonly Conversation[]> {
   const { limit = 50, platformType, codebaseId, excludeEmpty = false, userId } = filter;
+  const { parentConversationId } = filter;
   const params: unknown[] = [];
   let sql =
     'SELECT * FROM remote_agent_conversations WHERE deleted_at IS NULL AND (hidden IS NULL OR hidden = false)';
@@ -312,6 +315,11 @@ export async function listConversations(
   if (userId) {
     params.push(userId);
     sql += ` AND user_id = $${String(params.length)}`;
+  }
+
+  if (parentConversationId) {
+    params.push(parentConversationId);
+    sql += ` AND parent_conversation_id = $${String(params.length)}`;
   }
 
   sql += visibilityWhere(visibility, params);

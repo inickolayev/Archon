@@ -10,6 +10,7 @@ type RawConversation = Pick<
   | 'last_activity_at'
   | 'user_id'
   | 'codebase_id'
+  | 'parent_conversation_id'
 >;
 
 /** Conversation summary primitive. Normalized from the server conversation row. */
@@ -26,6 +27,10 @@ export interface ConversationSummary {
   userId: RawConversation['user_id'];
   /** The project the chat belongs to; null for a chat of no project (chesswin-factory#48). */
   codebaseId: RawConversation['codebase_id'];
+  /** ChessWin (chesswin-factory#47): the database id, which a child's `parentId` names. */
+  dbId?: RawConversation['id'];
+  /** ChessWin (chesswin-factory#47): the database id of the chat that created this one. */
+  parentId?: string | null;
 }
 
 export function toConversationSummary(raw: RawConversation): ConversationSummary {
@@ -36,7 +41,23 @@ export function toConversationSummary(raw: RawConversation): ConversationSummary
     lastActivityAt: raw.last_activity_at,
     userId: raw.user_id,
     codebaseId: raw.codebase_id,
+    dbId: raw.id,
+    parentId: raw.parent_conversation_id ?? null,
   };
+}
+
+/**
+ * ChessWin (chesswin-factory#47): how a chat created by another chat names its parent — by
+ * title when the parent is among `known`, otherwise generically. Null for a chat with none.
+ */
+export function parentMark(
+  conversation: ConversationSummary,
+  known: readonly ConversationSummary[]
+): string | null {
+  const parentId = conversation.parentId ?? null;
+  if (parentId === null) return null;
+  const parent = known.find(other => other.dbId === parentId);
+  return parent === undefined ? '← parent chat' : `← ${conversationLabel(parent)}`;
 }
 
 /**

@@ -1,6 +1,10 @@
 import type { ReactElement } from 'react';
 import { relativeTime } from '../lib/format';
-import { conversationLabel, type ConversationSummary } from '../primitives/conversation';
+import {
+  conversationLabel,
+  parentMark,
+  type ConversationSummary,
+} from '../primitives/conversation';
 import { authorLabel, EMPTY_DIRECTORY, type Directory } from '../primitives/author';
 import { PlatformBadge } from './PlatformBadge';
 
@@ -45,6 +49,8 @@ export function ChatList({
     <ul className="flex max-h-[50vh] flex-col gap-px overflow-y-auto p-1.5">
       {conversations.map(conversation => {
         const isActive = conversation.id === activeId;
+        // ChessWin (chesswin-factory#47): a chat created by a chat names its parent.
+        const parent = parentMark(conversation, conversations);
         return (
           <li key={conversation.id}>
             <button
@@ -65,6 +71,11 @@ export function ChatList({
                 >
                   {conversationLabel(conversation)}
                 </span>
+                {parent !== null ? (
+                  <span className="shrink-0 truncate font-mono text-console-10 text-text-tertiary">
+                    {parent}
+                  </span>
+                ) : null}
               </span>
               <span className="flex items-center gap-1.5 font-mono text-console-10 text-text-tertiary">
                 <PlatformBadge platformType={conversation.platformType} />

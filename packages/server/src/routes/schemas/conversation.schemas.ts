@@ -14,6 +14,8 @@ export const conversationSchema = conversationRowSchema
     updated_at: z.string().datetime(),
     deleted_at: z.string().datetime().nullable(),
     last_activity_at: z.string().datetime().nullable(),
+    // ChessWin (chesswin-factory#47): the chat that created this one, when a chat did.
+    parent_conversation_id: z.string().nullable().optional(),
   })
   .openapi('Conversation');
 
@@ -25,6 +27,8 @@ export const listConversationsQuerySchema = z.object({
   // identity resolves (always, where conversations are private). Enum makes the
   // boolean contract explicit (the handler treats only 'true' as on).
   mine: z.enum(['true', 'false']).optional(),
+  // ChessWin (chesswin-factory#47): only the chats this chat (its row id) created.
+  parentId: z.string().optional(),
 });
 
 /** GET /api/conversations response. */
