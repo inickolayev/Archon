@@ -101,10 +101,13 @@ describe('the automatic branch', () => {
   });
 
   test('the base tree is not edited', async () => {
+    // The base tree's own untracked files (the project's .env) are its business.
+    const before = await git(project.repo, 'status', '--porcelain');
     const ensured = await chatOnAutoBranch();
     await writeFile(join(ensured.cwd as string, 'new-file.txt'), 'chat work\n');
 
-    expect(await git(project.repo, 'status', '--porcelain')).toBe('');
+    expect(await git(project.repo, 'status', '--porcelain')).toBe(before);
+    expect(before).not.toContain('new-file.txt');
   });
 
   test('a chat bound to the base tree by /worktree remove gets its branch too', async () => {
@@ -177,6 +180,33 @@ describe('a named branch', () => {
     expect(await git(project.repo, 'branch', '--list', autoChatBranchName(onAuto.id))).toBe('');
   });
 
+  test('leaving an automatic branch never deletes it in origin, even with commits there only', async () => {
+    const onAuto = await chatOnAutoBranch();
+    const autoPath = onAuto.cwd as string;
+    const autoBranch = autoChatBranchName(onAuto.id);
+    const pushedElsewhere = await commitFile(autoPath, 'elsewhere.txt', 'x\n');
+    await git(autoPath, 'push', '-q', 'origin', `HEAD:refs/heads/${autoBranch}`);
+    await git(autoPath, 'reset', '-q', '--hard', 'HEAD~1');
+
+    const { result } = await bound(onAuto, 'feat/moved');
+
+    expect(result.ok).toBe(true);
+    expect(await originHead(project.remote, autoBranch)).toBe(pushedElsewhere);
+  });
+
+  test('ignored files that are not secrets are work: the worktree is kept and renamed', async () => {
+    const onAuto = await chatOnAutoBranch();
+    const autoPath = onAuto.cwd as string;
+    await writeFile(join(autoPath, 'notes.log'), 'my findings\n');
+
+    const { result, after } = await bound(onAuto, 'feat/with-notes');
+
+    expect(result.ok).toBe(true);
+    expect(after.cwd).toBe(autoPath);
+    expect(existsSync(join(autoPath, 'notes.log'))).toBe(true);
+    expect(await branchOf(autoPath)).toBe('feat/with-notes');
+  });
+
   test('an automatic branch with commits is renamed and pushed; the old name stays in origin', async () => {
     const onAuto = await chatOnAutoBranch();
     const auto = autoChatBranchName(onAuto.id);
@@ -196,6 +226,30 @@ describe('a named branch', () => {
     expect((await isolationDb.getById(after.isolation_env_id as string))?.branch_name).toBe(
       'feat/9-x'
     );
+  });
+
+  test('a rename the database refuses is undone in git, so the chat keeps pushing', async () => {
+    const onAuto = await chatOnAutoBranch();
+    const autoPath = onAuto.cwd as string;
+    const autoBranch = autoChatBranchName(onAuto.id);
+    await commitFile(autoPath, 'work.txt', 'work\n');
+    // Another active environment already holds the workflow id the renamed one needs.
+    await db.query(
+      `INSERT INTO remote_agent_isolation_environments
+         (id, codebase_id, workflow_type, workflow_id, working_path, branch_name)
+       VALUES ('blocker', $1, 'task', 'chat:feat/blocked', '/nowhere', 'unrelated')`,
+      [codebase.id]
+    );
+
+    const { result, after } = await bound(onAuto, 'feat/blocked');
+
+    expect(result.ok).toBe(false);
+    expect(await branchOf(autoPath)).toBe(autoBranch);
+    expect(await git(autoPath, 'config', `branch.${autoBranch}.merge`)).toBe(
+      `refs/heads/${autoBranch}`
+    );
+    expect(await git(project.repo, 'branch', '--list', 'feat/blocked')).toBe('');
+    expect(after).toMatchObject({ cwd: autoPath, isolation_env_id: onAuto.isolation_env_id });
   });
 
   test('an automatic branch with commits is not merged into a branch that already exists', async () => {
@@ -223,6 +277,30 @@ describe('a named branch', () => {
       expect(after).toMatchObject({ cwd: null, isolation_env_id: null });
     }
   );
+
+  test.each(['--detach', '-f', 'ma*', 'ma?n', 'ma[i]n', 'a..b', '@{-1}', ''])(
+    'an invalid base (%s) is refused before git sees it, and binds nothing',
+    async from => {
+      const conversation = await insertConversation(db, codebase.id);
+      const branches = await git(project.repo, 'branch', '--list');
+
+      const { result, after } = await bound(conversation, 'feat/from-check', from);
+
+      expect(result.ok).toBe(false);
+      expect(!result.ok && result.reason).toContain('недопустимое имя базы');
+      expect(after).toMatchObject({ cwd: null, isolation_env_id: null });
+      expect(await git(project.repo, 'branch', '--list')).toBe(branches);
+    }
+  );
+
+  test.each(['ma*', 'ma?n', '-x'])('an invalid branch name (%s) is refused', async name => {
+    const conversation = await insertConversation(db, codebase.id);
+
+    const { result } = await bound(conversation, name);
+
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toContain('недопустимое имя ветки');
+  });
 
   test('a chat already on a named branch is not moved', async () => {
     const conversation = await insertConversation(db, codebase.id);

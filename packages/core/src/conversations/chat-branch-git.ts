@@ -60,10 +60,15 @@ export function lastLine(text: string): string {
   return lines.at(-1) ?? 'no output';
 }
 
-/** Whether git accepts `name` as a branch name (`git check-ref-format --branch`). */
+/**
+ * Whether git accepts `name` as a branch name (`git check-ref-format --branch`). Checked
+ * here before git sees it too: a leading `-` would be read as an option, and glob
+ * characters as a refspec pattern.
+ */
 export async function isValidBranchName(cwd: string, name: string): Promise<boolean> {
   // `@{-1}` and friends are expansions, not names; a branch must be named literally.
   if (name.length === 0 || name.startsWith('-') || name.includes('@{')) return false;
+  if (/[*?[\\\s]/.test(name)) return false;
   const outcome = await tryGit(cwd, ['check-ref-format', '--branch', name]);
   return outcome.ok && outcome.stdout === name;
 }
@@ -102,6 +107,9 @@ export async function originDefaultBranch(repo: string): Promise<string | null> 
  * sha, a local-only ref) is passed through for git to resolve or refuse.
  */
 export async function resolveStartPoint(repo: string, fromBranch: string): Promise<string> {
+  if (!(await isValidBranchName(repo, fromBranch))) {
+    throw new Error(`недопустимое имя базы: «${fromBranch}»`);
+  }
   if ((await remoteBranchHead(repo, fromBranch)) === null) return fromBranch;
   await runGit(
     repo,

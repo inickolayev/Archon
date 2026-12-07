@@ -26,11 +26,13 @@ import {
   currentBranch,
   isDirty,
   lastLine,
+  originDefaultBranch,
   REMOTE_TIMEOUT_MS,
   runGit,
   tryGit,
 } from './chat-branch-git';
-import { wipExcludedPaths, wipExcludedPatterns } from './chat-branch-secrets';
+import { SECRET_PATTERNS, wipExcludedPaths, wipExcludedPatterns } from './chat-branch-secrets';
+import { loadWorktreeConfig } from '../workflows/worktree-setup';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
@@ -44,6 +46,8 @@ export interface ChatBranchPushInput {
   /** The project's base tree, whose `worktree:` config names the copied and linked paths. */
   repo: string;
   turnId: string;
+  /** The project's default branch as the engine recorded it; never pushed to. */
+  defaultBranch?: string;
 }
 
 export interface ChatBranchPush {
@@ -81,8 +85,18 @@ export async function pushChatBranch(input: ChatBranchPushInput): Promise<ChatBr
     };
   }
 
+  if (await isProtectedBranch(input)) {
+    return {
+      pushed: false,
+      skipped: [],
+      line:
+        `Ветка «${branch}»: ветку по умолчанию проекта чат не пушит. ` +
+        'Ничего не закоммичено и не запушено: привяжите чат к рабочей ветке (/branch).',
+    };
+  }
+
   const wip = await commitLeftovers(input);
-  const delivery = await deliver(worktree, branch);
+  const delivery = await deliver(input);
   const parts = [deliveryLine(branch, delivery, wip.commit)];
   if (wip.skipped.length > 0) {
     parts.push(`Не вошли в WIP-коммит (секреты, остались в worktree): ${wip.skipped.join(', ')}.`);
@@ -96,24 +110,77 @@ export async function pushChatBranch(input: ChatBranchPushInput): Promise<ChatBr
   };
 }
 
+/**
+ * Whether `branch` is one a chat must never push to: origin's default as origin says it now
+ * (the recorded `origin/HEAD` and the project row can both be stale), as git last recorded
+ * it, the project's recorded default, or its `worktree.baseBranch`.
+ */
+async function isProtectedBranch({
+  worktree,
+  branch,
+  repo,
+  defaultBranch,
+}: ChatBranchPushInput): Promise<boolean> {
+  const [live, recorded, config] = await Promise.all([
+    liveOriginDefault(worktree),
+    originDefaultBranch(repo),
+    loadWorktreeConfig(repo).catch(() => null),
+  ]);
+  return [live, recorded, defaultBranch, config?.baseBranch].includes(branch);
+}
+
+/** The branch origin's HEAD points at, asked of origin; null when it does not say. */
+async function liveOriginDefault(worktree: string): Promise<string | null> {
+  const listed = await tryGit(
+    worktree,
+    ['ls-remote', '--symref', CHAT_REMOTE, 'HEAD'],
+    REMOTE_TIMEOUT_MS
+  );
+  const match = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(listed.stdout);
+  return listed.ok && match?.[1] !== undefined ? match[1] : null;
+}
+
 interface Leftovers {
   commit?: string;
   skipped: string[];
   failure?: string;
 }
 
-async function commitLeftovers({
-  worktree,
-  repo,
-  turnId,
-}: ChatBranchPushInput): Promise<Leftovers> {
-  if (!(await isDirty(worktree))) return { skipped: [] };
+/**
+ * The WIP commit, which never throws: a failure is said in the branch line, and the turn's
+ * earlier commits are pushed all the same. The excluded paths are known before anything is
+ * staged, and whatever goes wrong after staging unstages everything again, so a secret is
+ * never left in the index for the agent's next commit to take.
+ */
+async function commitLeftovers(input: ChatBranchPushInput): Promise<Leftovers> {
+  const { worktree, repo } = input;
+  let patterns: string[];
+  try {
+    if (!(await isDirty(worktree))) return { skipped: [] };
+    patterns = await wipExcludedPatterns(repo);
+  } catch (error) {
+    return { skipped: [], failure: errorText(error) };
+  }
+  try {
+    return await stageAndCommit(input, patterns);
+  } catch (error) {
+    await tryGit(worktree, ['reset', '-q']);
+    return { skipped: [], failure: errorText(error) };
+  }
+}
+
+async function stageAndCommit(
+  { worktree, turnId }: ChatBranchPushInput,
+  patterns: readonly string[]
+): Promise<Leftovers> {
   await runGit(worktree, ['add', '-A']);
   const staged = (await runGit(worktree, ['diff', '--cached', '--name-only', '-z']))
     .split('\0')
     .filter(path => path.length > 0);
-  const skipped = wipExcludedPaths(staged, await wipExcludedPatterns(repo));
-  if (skipped.length > 0) await runGit(worktree, ['restore', '--staged', '--', ...skipped]);
+  const skipped = wipExcludedPaths(staged, patterns);
+  if (skipped.length > 0) {
+    await runGit(worktree, ['--literal-pathspecs', 'restore', '--staged', '--', ...skipped]);
+  }
   // Exit 0 means the index matches HEAD: only secrets were left, and they stay out.
   if ((await tryGit(worktree, ['diff', '--cached', '--quiet'])).ok) return { skipped };
   const committed = await tryGit(worktree, [
@@ -123,8 +190,12 @@ async function commitLeftovers({
     '-m',
     `wip(chat): незакоммиченное после хода ${turnId}`,
   ]);
-  if (!committed.ok) return { skipped, failure: lastLine(committed.stderr) };
+  if (!committed.ok) throw new Error(lastLine(committed.stderr));
   return { skipped, commit: await runGit(worktree, ['rev-parse', 'HEAD']) };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 type Delivery =
@@ -132,7 +203,7 @@ type Delivery =
   | { kind: 'not_in_origin' }
   | { kind: 'failed'; reason: string; unpushed: number };
 
-async function deliver(worktree: string, branch: string): Promise<Delivery> {
+async function deliver({ worktree, branch, repo }: ChatBranchPushInput): Promise<Delivery> {
   const head = await runGit(worktree, ['rev-parse', 'HEAD']);
   const before = await readOrigin(worktree, branch);
   if (before.kind === 'failed') return before;
@@ -140,6 +211,16 @@ async function deliver(worktree: string, branch: string): Promise<Delivery> {
   // A chat that never committed does not leave an empty branch in origin.
   if (before.sha === null && (await countOwnCommits(worktree, branch)) === 0) {
     return { kind: 'not_in_origin' };
+  }
+  const leak = await findSecretInUnpushed(worktree, repo);
+  if (leak !== null) {
+    return {
+      kind: 'failed',
+      reason:
+        `коммит ${leak.commit} добавляет «${leak.path}», похожий на секрет. ` +
+        'Историю движок не переписывает: что делать с этим коммитом, решает человек',
+      unpushed: await countUnpushedCommits(worktree),
+    };
   }
   const push = await tryGit(
     worktree,
@@ -157,6 +238,42 @@ async function deliver(worktree: string, branch: string): Promise<Delivery> {
   const after = await readOrigin(worktree, branch);
   if (after.kind === 'failed') return after;
   return { kind: 'pushed', originHead: after.sha ?? head };
+}
+
+/**
+ * The first commit not yet in origin that adds a path the WIP commit would have kept out:
+ * a key the agent forced in, the copied `.env`. Null when there is none.
+ */
+async function findSecretInUnpushed(
+  worktree: string,
+  repo: string
+): Promise<{ commit: string; path: string } | null> {
+  const patterns = await wipExcludedPatterns(repo).catch(() => [...SECRET_PATTERNS]);
+  const commits = (
+    await runGit(worktree, ['rev-list', '--reverse', 'HEAD', '--not', `--remotes=${CHAT_REMOTE}`])
+  )
+    .split('\n')
+    .filter(sha => sha.length > 0);
+  for (const commit of commits) {
+    const added = (
+      await runGit(worktree, [
+        'diff-tree',
+        '--root',
+        '--no-commit-id',
+        '-r',
+        '--no-renames',
+        '--name-only',
+        '--diff-filter=A',
+        '-z',
+        commit,
+      ])
+    )
+      .split('\0')
+      .filter(path => path.length > 0);
+    const path = wipExcludedPaths(added, patterns)[0];
+    if (path !== undefined) return { commit, path };
+  }
+  return null;
 }
 
 async function readOrigin(
@@ -236,6 +353,7 @@ export async function finishChatBranchTurn(
       branch: env.branch_name,
       repo: codebase.default_cwd,
       turnId: randomUUID().slice(0, 8),
+      ...(codebase.default_branch ? { defaultBranch: codebase.default_branch } : {}),
     });
     getLog().info(
       {
