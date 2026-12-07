@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
+import type { ChatBranchRequest } from '../skills/chat-branch';
 
 /**
  * The branch field of «+ New chat» (chesswin-factory#45). `Branch` opens a small form: a
@@ -11,10 +12,7 @@ import { useState, type FormEvent, type ReactElement } from 'react';
  * click.
  */
 
-export interface ChatBranchRequest {
-  branch: string;
-  fromBranch?: string;
-}
+export type { ChatBranchRequest };
 
 interface NewChatOnBranchProps {
   /** Create the chat on the branch; a rejection is shown as the reason. */

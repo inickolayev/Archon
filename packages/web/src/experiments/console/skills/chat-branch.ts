@@ -1,4 +1,4 @@
-import type { paths } from '../../../lib/api.generated';
+import type { components, paths } from '../../../lib/api.generated';
 import { HttpError, requestJson } from '../lib/http';
 
 /**
@@ -11,11 +11,11 @@ import { HttpError, requestJson } from '../lib/http';
 type CreateConversationResponse =
   paths['/api/conversations']['post']['responses'][200]['content']['application/json'];
 
-export interface ChatBranchRequest {
-  branch: string;
-  /** Where a branch that does not exist yet is cut from; the project's base when absent. */
-  fromBranch?: string;
-}
+type CreateConversationBody = components['schemas']['CreateConversationBody'];
+
+/** The branch, and where a branch that does not exist yet is cut from (the project's base when absent). */
+export type ChatBranchRequest = Required<Pick<CreateConversationBody, 'branch'>> &
+  Pick<CreateConversationBody, 'fromBranch'>;
 
 export async function createChatOnBranch(
   projectId: string,

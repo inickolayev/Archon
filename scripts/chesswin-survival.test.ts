@@ -115,6 +115,34 @@ const OURS: Record<string, string[]> = {
     'packages/cli/src/commands/workflow-source-global.test.ts',
     'packages/cli/src/commands/workflow-source-global.integration.spec.ts',
   ],
+  // A chat of a git project works in its own worktree on its own branch, and whatever a turn
+  // did is in origin when it ends (chesswin-factory#45, ADR 0012).
+  'a chat works on its own branch and pushes': [
+    'packages/core/src/conversations/chat-branch.ts',
+    'packages/core/src/conversations/chat-branch.test.ts',
+    'packages/core/src/conversations/chat-branch-api.ts',
+    'packages/core/src/conversations/chat-branch-git.ts',
+    'packages/core/src/conversations/chat-branch-owner.ts',
+    'packages/core/src/conversations/chat-branch-owner.test.ts',
+    'packages/core/src/conversations/chat-branch-prompt.ts',
+    'packages/core/src/conversations/chat-branch-push.ts',
+    'packages/core/src/conversations/chat-branch-push.test.ts',
+    'packages/core/src/conversations/chat-branch-secrets.ts',
+    'packages/core/src/conversations/chat-branch-store.ts',
+    'packages/core/src/conversations/chat-branch-turn.ts',
+    'packages/core/src/test/chat-branch-fixture.ts',
+    'packages/core/src/handlers/commands/branch.ts',
+    'packages/core/src/handlers/commands/branch.test.ts',
+    'packages/core/src/orchestrator/orchestrator-agent-chat-branch.test.ts',
+    'packages/core/src/services/cleanup/chat-branch-cleanup.test.ts',
+    'packages/server/src/routes/api.conversations-branch.ts',
+    'packages/server/src/routes/api.conversations-branch.test.ts',
+    'packages/server/src/mcp/archon-mcp-chat-branch.test.ts',
+    'packages/web/src/experiments/console/components/NewChatOnBranch.tsx',
+    'packages/web/src/experiments/console/components/NewChatOnBranch.test.tsx',
+    'packages/web/src/experiments/console/skills/chat-branch.ts',
+    'packages/web/src/experiments/console/skills/chat-branch.test.ts',
+  ],
 };
 
 /**
@@ -176,6 +204,28 @@ const OURS_INSIDE_THEIRS: Record<string, [string, string][]> = {
   // of the Factory's pack is refused again (chesswin-factory#40).
   'the Factory runs its global pack under a pinned --workflow-source (wiring)': [
     ['packages/cli/src/commands/workflow-run-source-check.ts', 'workflowSourceAdmits('],
+  ],
+  // Without these the files above survive and nothing calls them: chats edit the project's
+  // base tree again, a turn's work stays unpushed, and `/branch` goes to the model
+  // (chesswin-factory#45).
+  'a chat works on its own branch and pushes (wiring)': [
+    [
+      'packages/core/src/orchestrator/orchestrator-agent.ts',
+      'ensureChatBranch(conversation, codebases)',
+    ],
+    ['packages/core/src/orchestrator/orchestrator-agent.ts', 'finishChatBranchTurn('],
+    [
+      'packages/core/src/orchestrator/orchestrator-agent.ts',
+      "ChessWin: the chat's working branch (chesswin-factory#45)",
+    ],
+    ['packages/core/src/orchestrator/prompt-builder.ts', 'chatBranchPromptSection('],
+    ['packages/core/src/handlers/command-handler.ts', 'handleBranchCommand('],
+    ['packages/core/package.json', './conversations/chat-branch-api'],
+    ['packages/server/src/routes/api.conversations.ts', 'bindNewChatBranch('],
+    ['packages/server/src/routes/schemas/conversation.schemas.ts', 'fromBranch:'],
+    ['packages/server/src/mcp/chat-tools.ts', 'fromBranch'],
+    ['packages/web/src/experiments/console/components/ChatPicker.tsx', '<NewChatOnBranch'],
+    ['packages/web/src/experiments/console/routes/ChatPage.tsx', 'createChatOnBranch('],
   ],
 };
 
