@@ -12,6 +12,8 @@ import * as isolationEnvDb from '../db/isolation-environments';
 /** A conversation bound to an environment, with what says whether it is still in use. */
 export interface EnvConversation {
   id: string;
+  /** What a running turn is registered under (`turn-control`). */
+  platform_conversation_id: string;
   title: string | null;
   /** SQLite hands booleans back as 0/1. */
   hidden: boolean | number;
@@ -24,7 +26,7 @@ export async function listConversationsOnEnv(
   exceptId: string
 ): Promise<readonly EnvConversation[]> {
   const result = await pool.query<EnvConversation>(
-    `SELECT id, title, hidden, deleted_at FROM remote_agent_conversations
+    `SELECT id, platform_conversation_id, title, hidden, deleted_at FROM remote_agent_conversations
      WHERE isolation_env_id = $1 AND id <> $2
      ORDER BY created_at`,
     [envId, exceptId]
@@ -62,6 +64,36 @@ export async function detachOtherConversations(envId: string, exceptId: string):
      WHERE isolation_env_id = $1 AND id <> $2`,
     [envId, exceptId]
   );
+}
+
+/** The metadata key naming the conversation that owns a chat environment. */
+export const CHAT_BRANCH_OWNER_KEY = 'chatBranchOwner';
+
+/**
+ * Make `conversationId` the environment's owner, if the owner is still `expectedOwner` (null:
+ * none recorded) and the environment is still active: one conditional UPDATE, so of two
+ * chats that saw the same free holder only one gets it. `metadata` is merged in with it.
+ * Returns whether this call won.
+ */
+export async function claimEnvOwner(
+  envId: string,
+  conversationId: string,
+  expectedOwner: string | null,
+  metadata: Record<string, unknown>
+): Promise<boolean> {
+  const dialect = getDialect();
+  const result = await pool.query(
+    `UPDATE remote_agent_isolation_environments
+     SET metadata = ${dialect.jsonMerge('metadata', 1)}
+     WHERE id = $2 AND status = 'active'
+       AND COALESCE(${dialect.jsonText('metadata', CHAT_BRANCH_OWNER_KEY)}, '') = $3`,
+    [
+      JSON.stringify({ ...metadata, [CHAT_BRANCH_OWNER_KEY]: conversationId }),
+      envId,
+      expectedOwner ?? '',
+    ]
+  );
+  return result.rowCount === 1;
 }
 
 /** The environment's checkout was renamed onto `branch` (the worktree stays where it is). */

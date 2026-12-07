@@ -29,6 +29,8 @@ const { bindChatBranch } = await import('./chat-branch');
 const isolationDb = await import('../db/isolation-environments');
 const { createRegisteredWorktree } = await import('../workflows/registered-worktree');
 const { ensureIsolationConfigured } = await import('../orchestrator/dispatch/isolation-resolver');
+const { beginTurn } = await import('../orchestrator/turn-control');
+const { takeOverEnv } = await import('./chat-branch-owner');
 
 const track = trackTempRoots();
 let base: string;
@@ -171,5 +173,50 @@ describe('a finished worker hands its worktree over', () => {
 
     expect(result.ok).toBe(true);
     expect(after).toMatchObject({ cwd: env.working_path, isolation_env_id: env.id });
+  });
+});
+
+describe('the takeover is one step', () => {
+  test('a hidden chat with a turn still running is a live worker', async () => {
+    const first = await chatOn(BRANCH, 'first chat');
+    await db.query('UPDATE remote_agent_conversations SET hidden = 1 WHERE id = $1', [first.id]);
+    const turn = beginTurn(first.platform_conversation_id);
+
+    const { result, after } = await secondChatAsks();
+    turn.release();
+
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toContain(first.id);
+    expect(after).toMatchObject({ cwd: null, isolation_env_id: null });
+  });
+
+  test('a takeover from a stale look at the holder fails and binds nothing', async () => {
+    const env = await worktreeOn(BRANCH);
+    const a = await insertConversation(db, codebase.id, 'a');
+    const b = await insertConversation(db, codebase.id, 'b');
+
+    // Both looked at the holder while it was free; `a` took it first.
+    expect(await takeOverEnv(env, a)).not.toBeNull();
+    expect(await takeOverEnv(env, b)).toBeNull();
+
+    expect(await readConversation(db, a.id)).toMatchObject({ isolation_env_id: env.id });
+    expect(await readConversation(db, b.id)).toMatchObject({ isolation_env_id: null, cwd: null });
+  });
+
+  test('two chats asking at once for a finished worker’s branch: one gets it', async () => {
+    const env = await worktreeOn(BRANCH);
+    const a = await insertConversation(db, codebase.id, 'a');
+    const b = await insertConversation(db, codebase.id, 'b');
+
+    const results = await Promise.all([
+      bindChatBranch(a, { branch: BRANCH }),
+      bindChatBranch(b, { branch: BRANCH }),
+    ]);
+
+    expect(results.filter(result => result.ok)).toHaveLength(1);
+    const bound = [await readConversation(db, a.id), await readConversation(db, b.id)].filter(
+      chat => chat.isolation_env_id === env.id
+    );
+    expect(bound).toHaveLength(1);
   });
 });

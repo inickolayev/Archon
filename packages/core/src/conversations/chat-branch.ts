@@ -40,7 +40,7 @@ import {
   tryGit,
   REMOTE_TIMEOUT_MS,
 } from './chat-branch-git';
-import { findActiveEnvOnBranch, renameEnvBranch } from './chat-branch-store';
+import { CHAT_BRANCH_OWNER_KEY, findActiveEnvOnBranch, renameEnvBranch } from './chat-branch-store';
 import { checkBranchOwner, takeOverEnv } from './chat-branch-owner';
 import { ignoredWorkPaths, prepareChatWorktree } from './chat-branch-secrets';
 
@@ -224,6 +224,9 @@ async function attachBranch(
     const refusal = await checkBranchOwner(holder, conversation.id);
     if (refusal !== null) return refuse(refusal);
     const previous = await takeOverEnv(holder, conversation);
+    if (previous === null) {
+      return refuse(`ветку «${request.branch}» только что занял другой чат — попробуйте ещё раз`);
+    }
     await prepareChatWorktree(holder.working_path, holder.branch_name, codebase.default_cwd);
     return bound(
       { ...conversation, isolation_env_id: holder.id, cwd: holder.working_path },
@@ -266,7 +269,7 @@ async function createBranchEnv(
       workflowId: `chat:${branch}`,
       createdByPlatform: conversation.platform_type,
       ...(conversation.user_id !== null ? { createdByUserId: conversation.user_id } : {}),
-      metadata: { [CHAT_BRANCH_METADATA_KEY]: true },
+      metadata: { [CHAT_BRANCH_METADATA_KEY]: true, [CHAT_BRANCH_OWNER_KEY]: conversation.id },
     });
     await prepareChatWorktree(env.workingPath, branch, repo);
     await db.updateConversation(conversation.id, {
