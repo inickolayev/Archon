@@ -11,20 +11,27 @@
  * not filtered: those are its responsibility and the pull request review's.
  */
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, posix } from 'node:path';
 import { loadWorktreeConfig } from '../workflows/worktree-setup';
 import { runGit, setUpstream } from './chat-branch-git';
 
-/** Known secret files, in gitignore syntax. */
+/** Known secret files, in gitignore syntax. Matched without regard to case. */
 export const SECRET_PATTERNS: readonly string[] = [
   '.env*',
+  '*.env',
   '*.pem',
   '*.key',
   '*.p12',
+  '*.pfx',
+  '*.keystore',
   'id_rsa*',
+  'id_ed25519*',
+  'id_ecdsa*',
   '*credentials*.json',
   'secrets/',
   '.npmrc',
+  '.netrc',
+  '.pypirc',
 ];
 
 const EXCLUDE_MARKER = '# Archon chat branch: never in a WIP commit (chesswin-factory#45)';
@@ -33,10 +40,26 @@ const EXCLUDE_MARKER = '# Archon chat branch: never in a WIP commit (chesswin-fa
 export async function wipExcludedPatterns(repo: string): Promise<string[]> {
   const config = await loadWorktreeConfig(repo);
   const projectPaths = [...(config?.copyFiles ?? []), ...(config?.linkFiles ?? [])]
-    .map(entry => entry.trim())
-    .filter(entry => entry.length > 0)
-    .map(entry => (entry.startsWith('/') ? entry : `/${entry}`));
+    .map(projectRelative)
+    .filter((entry): entry is string => entry !== null)
+    .map(entry => `/${escapeGlob(entry)}`);
   return [...new Set([...projectPaths, ...SECRET_PATTERNS])];
+}
+
+/** A configured path as git names it from the worktree root (`./a/../b/` is `b`), or null. */
+function projectRelative(entry: string): string | null {
+  const normalized = posix
+    .normalize(entry.trim().replace(/\\/g, '/'))
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+  if (normalized === '' || normalized === '.' || normalized === '..') return null;
+  return normalized.startsWith('../') ? null : normalized;
+}
+
+/** A literal path in gitignore syntax: its glob characters escaped. */
+function escapeGlob(path: string): string {
+  return path.replace(/[*?[\]\\!#]/g, '\\$&');
 }
 
 /** A chat worktree made ready for the agent: upstream set, WIP-excluded paths out of sight. */
@@ -75,15 +98,17 @@ async function addToInfoExclude(worktree: string, patterns: readonly string[]): 
 }
 
 function globToRegExp(glob: string): RegExp {
-  const source = glob
-    .split('')
-    .map(char => {
-      if (char === '*') return '[^/]*';
-      if (char === '?') return '[^/]';
-      return char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    })
-    .join('');
-  return new RegExp(`^${source}$`);
+  let source = '';
+  for (let i = 0; i < glob.length; i++) {
+    const char = glob[i] ?? '';
+    // A backslash makes the next character literal, as in .gitignore.
+    const literal = char === '\\' ? (glob[++i] ?? '') : null;
+    if (literal === null && char === '*') source += '[^/]*';
+    else if (literal === null && char === '?') source += '[^/]';
+    else source += (literal ?? char).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  // Case does not hide a secret: `.ENV` is as much a secret as `.env`.
+  return new RegExp(`^${source}$`, 'i');
 }
 
 /**

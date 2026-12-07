@@ -29,6 +29,9 @@ const db = await installChatBranchDb();
 const { autoChatBranchName, ensureChatBranch } = await import('./chat-branch');
 const { pushChatBranch, finishChatBranchTurn } = await import('./chat-branch-push');
 const { chatBranchPromptSection } = await import('./chat-branch-prompt');
+const { SECRET_PATTERNS, wipExcludedPaths, wipExcludedPatterns } = await import(
+  './chat-branch-secrets'
+);
 const { buildOrchestratorSystemAppend } = await import('../orchestrator/prompt-builder');
 
 const track = trackTempRoots();
@@ -210,6 +213,51 @@ describe('a WIP commit that cannot be made', () => {
 
     expect(await filesInHead()).toEqual(['kept.txt']);
     expect(pushed.skipped.sort()).toEqual(['*.pem', 'a.pem']);
+  });
+});
+
+async function setProjectWorktreeConfig(copyFiles: string[]): Promise<void> {
+  const list = copyFiles.map(entry => `    - ${entry}`).join('\n');
+  await writeFile(
+    join(project.repo, '.archon', 'config.yaml'),
+    `worktree:\n  path: .worktrees\n  copyFiles:\n${list}\n  linkFiles:\n    - shared\n`
+  );
+}
+
+describe('which paths count as secrets', () => {
+  test('a copied path written as ./path is still the copied path', async () => {
+    await setProjectWorktreeConfig(['./conf/local.json', './.env']);
+
+    const patterns = await wipExcludedPatterns(project.repo);
+
+    expect(wipExcludedPaths(['conf/local.json', 'conf/other.json'], patterns)).toEqual([
+      'conf/local.json',
+    ]);
+  });
+
+  test('keys, credentials and env files by their usual names, in any case', () => {
+    const secrets = [
+      '.env',
+      '.ENV',
+      'prod.env',
+      'deploy/Prod.ENV',
+      'id_rsa',
+      'ID_RSA.pub',
+      'home/id_ed25519',
+      'id_ecdsa.pub',
+      'KEY.PEM',
+      'cert.pfx',
+      'android/release.keystore',
+      '.netrc',
+      '.pypirc',
+      '.npmrc',
+      'my-credentials.json',
+      'secrets/token.txt',
+    ];
+
+    expect(
+      wipExcludedPaths([...secrets, 'README.md', 'src/environment.ts'], SECRET_PATTERNS)
+    ).toEqual(secrets);
   });
 });
 
