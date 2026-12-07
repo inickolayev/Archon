@@ -132,6 +132,27 @@ describe('with chat delegation', () => {
   });
 });
 
+test('a failure to tell the parent never fails the child’s turn', async () => {
+  const failing = mock(async () => {
+    throw new Error('parent gone');
+  });
+  // A lock that runs the handler without a signal, as test doubles of the lock do.
+  const bareLock = {
+    acquireLock: async (_id: string, fn: (signal: unknown, turnId: string) => Promise<void>) => {
+      await fn(undefined, 'turn-bare');
+      return { status: 'started', turnId: 'turn-bare' };
+    },
+  } as unknown as InstanceType<typeof ConversationLockManager>;
+  const dispatch = createOrchestratorDispatch(webAdapter, bareLock, undefined, {
+    operations,
+    notify: failing,
+  });
+  await expect(dispatch('web-dev', 'x', { actor: person })).resolves.toMatchObject({
+    accepted: true,
+  });
+  expect(contexts).toHaveLength(1);
+});
+
 test('without chat delegation the turn is as before: no operations, nobody told', async () => {
   await createOrchestratorDispatch(webAdapter, lockManager)('web-dev', 'x', { actor: person });
   await settled();

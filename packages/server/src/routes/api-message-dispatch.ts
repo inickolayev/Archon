@@ -225,12 +225,20 @@ export function createOrchestratorDispatch(
           // parent chat hears the turn is over. Never throws; the parent's dispatch only
           // asks its own lock, so this turn's release is not held up.
           if (tellParent !== undefined && ran) {
-            await tellParent({
-              conversationId,
-              turnId,
-              outcome: turnOutcome(failed, signal),
-              actor: extraContext.actor,
-            });
+            try {
+              await tellParent({
+                conversationId,
+                turnId,
+                outcome: turnOutcome(failed, signal),
+                actor: extraContext.actor,
+              });
+            } catch (notifyError) {
+              // The child's turn is over and answered: telling its parent never undoes that.
+              getLog().error(
+                { err: notifyError, conversationId },
+                'chat_delegation.notify_parent_failed'
+              );
+            }
           }
         }
       },
