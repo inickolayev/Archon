@@ -116,9 +116,9 @@ export async function prepareChatWorktree(
 
 /**
  * Point this worktree alone at an excludes file of its own. Per-worktree config needs
- * `extensions.worktreeConfig` (git 2.20+); setting it changes nothing for the other
- * worktrees, which have no `config.worktree`. The file is written whole and renamed into
- * place, so a reader never sees half of it.
+ * `extensions.worktreeConfig` (git 2.20+), turned on only after `core.bare` and
+ * `core.worktree` have moved out of the common config (`enableWorktreeConfig`). The file is
+ * written whole and renamed into place, so a reader never sees half of it.
  */
 async function writeWorktreeExcludes(worktree: string, patterns: readonly string[]): Promise<void> {
   const gitDir = await runGit(worktree, ['rev-parse', '--path-format=absolute', '--git-dir']);
@@ -126,8 +126,38 @@ async function writeWorktreeExcludes(worktree: string, patterns: readonly string
   const draft = `${path}.${randomUUID()}.tmp`;
   await writeFile(draft, `${[EXCLUDE_MARKER, ...patterns].join('\n')}\n`);
   await rename(draft, path);
-  await runGit(worktree, ['config', 'extensions.worktreeConfig', 'true']);
+  await enableWorktreeConfig(worktree);
   await runGit(worktree, ['config', '--worktree', 'core.excludesFile', path]);
+}
+
+/** Settings git-config(1) says must leave the common config once worktreeConfig is on. */
+const MAIN_WORKTREE_KEYS = ['core.bare', 'core.worktree'] as const;
+
+/**
+ * Turn on `extensions.worktreeConfig`. With it on, git applies `core.bare` and
+ * `core.worktree` from the common config to every worktree: a bare repository's
+ * `core.bare = true` then stops all of its linked worktrees ("must be run in a work tree").
+ * So, as git-config(1) prescribes, each is first moved, value untouched, to the main
+ * worktree's `config.worktree`; one already set there wins and the common copy just goes.
+ * Runs every time: it also repairs a repository where the extension was turned on before.
+ */
+async function enableWorktreeConfig(worktree: string): Promise<void> {
+  const commonDir = await runGit(worktree, [
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  ]);
+  const common = join(commonDir, 'config');
+  const main = join(commonDir, 'config.worktree');
+  for (const key of MAIN_WORKTREE_KEYS) {
+    const value = await tryGit(worktree, ['config', '--file', common, '--get', key]);
+    if (!value.ok) continue;
+    const inMain = await tryGit(worktree, ['config', '--file', main, '--get', key]);
+    if (!inMain.ok) await runGit(worktree, ['config', '--file', main, key, value.stdout]);
+    // A concurrent chat may have moved it already: a key that is gone is the goal.
+    await tryGit(worktree, ['config', '--file', common, '--unset', key]);
+  }
+  await runGit(worktree, ['config', 'extensions.worktreeConfig', 'true']);
 }
 
 function globToRegExp(glob: string): RegExp {
