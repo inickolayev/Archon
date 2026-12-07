@@ -163,6 +163,34 @@ describe('Только на уровень вверх', () => {
   });
 });
 
+describe('the parent acts only for its owner', () => {
+  test('a child someone else drove does not wake the parent: the notice waits for the owner', async () => {
+    await db.query(
+      `INSERT INTO remote_agent_users (id, display_name, role) VALUES ('user-2', 'Other', 'admin')`,
+      []
+    );
+    const other = { kind: 'user' as const, userId: 'user-2' };
+
+    const result = await notifyParentOfTurn(
+      { conversationId: 'web-developer', outcome: 'answered', actor: other },
+      dispatch
+    );
+
+    // No turn of the coordinator runs with its owner's rights on another person's say-so.
+    expect(result).toBe('held');
+    expect(woken).toEqual([]);
+    const [notice, ...rest] = await userMessages('coordinator');
+    expect(rest).toEqual([]);
+    // Saved for the owner, outside the queue: the owner's next message lets it in.
+    expect(notice?.user_id).toBe('user-1');
+    expect(meta(notice?.metadata)).toMatchObject({
+      source: 'child-turn',
+      delivery: { state: 'held' },
+    });
+    expect(await listQueuedMessages('coordinator')).toEqual([]);
+  });
+});
+
 describe('no endless waking', () => {
   test('a coordinator and a developer answering each other stop at the limit', async () => {
     process.env.CHAT_MAX_UNATTENDED_WAKES = '3';

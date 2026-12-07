@@ -11,7 +11,8 @@
  * The notice is said in the name of the person the chats act for — the parent's owner, else
  * the child's turn's person: a chat's turn answers one sender (#46), so a parent answering that
  * person takes the notice into its running turn, and a free one starts its turn as that person.
- * No new rights: the parent acts for the same person as the child.
+ * No new rights: the parent wakes only when the child's turn ran for the parent's owner (or the
+ * parent has none). A child someone else drove leaves its notice held for the owner, unwoken.
  *
  * The brake: past `maxUnattendedWakes()` machine wakes in a row, the notice is still saved —
  * held, outside the queue, until the person's next message lets it in — but wakes nobody, and
@@ -73,10 +74,14 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
     turn,
   });
 
-  const person = parent.user_id ?? (end.actor.kind === 'user' ? end.actor.userId : null);
+  const childPerson = end.actor.kind === 'user' ? end.actor.userId : null;
+  const person = parent.user_id ?? childPerson;
+  // Another person's turn does not run the parent with its owner's rights.
+  const otherPerson = parent.user_id !== null && childPerson !== parent.user_id;
   const limit = maxUnattendedWakes();
   const woken = await countUnattendedWakes(parent.id);
   const braked = woken >= limit;
+  const held = braked || otherPerson;
   const fields = {
     source: CHILD_TURN_SOURCE,
     childConversationId: child.platform_conversation_id,
@@ -87,9 +92,16 @@ async function notify(end: ChildTurnEnd, dispatch: ParentDispatch): Promise<Noti
     parent.id,
     'user',
     text,
-    braked ? heldDeliveryMetadata(fields) : queuedDeliveryMetadata(fields),
+    held ? heldDeliveryMetadata(fields) : queuedDeliveryMetadata(fields),
     person ?? undefined
   );
+  if (otherPerson) {
+    getLog().info(
+      { parentId: parent.id, childId: child.id, actor: end.actor.kind },
+      'chat_delegation.wake_held_other_person'
+    );
+    return 'held';
+  }
   if (braked) {
     if (woken === limit) await messageDb.addMessage(parent.id, 'assistant', wakesHeldNotice(limit));
     getLog().info({ parentId: parent.id, childId: child.id, woken }, 'chat_delegation.wake_held');
